@@ -340,6 +340,16 @@ Promise.resolve().then(async () => {
    */
   let iframe = null
 
+  const isIibTabActive = () => {
+    const el =
+      (typeof get_uiCurrentTabContent === 'function' && get_uiCurrentTabContent()) ||
+      gradioApp().querySelector('#tabs [role="tabpanel"][id^=tab_]:not([style*="display: none"]):not([hidden]):not(.hide)')
+    if (el?.id && el.id.includes('infinite-image-browsing')) return true
+    const btn = typeof get_uiCurrentTab === 'function' ? get_uiCurrentTab() : null
+    if (btn?.id && btn.id.includes('infinite-image-browsing')) return true
+    return Boolean(gradioApp().querySelector('#infinite_image_browsing_container_wrapper')?.offsetParent)
+  }
+
   const applyLayout = (targetWrap, targetIframe) => {
     if (!shouldMaximize || !targetWrap || !targetIframe) return
     try {
@@ -348,19 +358,21 @@ Promise.resolve().then(async () => {
         throw new Error('element \'#iib_top\' is not found')
       }
       const topRect = iibTop.getBoundingClientRect()
+      const topPx = Math.max(isLobe() ? 32 : 128, Math.round(topRect.top || 0)) - 10
       targetWrap.style = `
-        top:${Math.max(isLobe() ? 32 : 128, topRect.top) - 10}px;
+        top:${topPx}px;
         position: fixed;
         left: 10px;
         right: 10px;
         z-index: 100;
         width: unset;
+        height: auto;
         bottom: 10px;`
-      targetIframe.style = 'width: 100%;height:100%'
+      targetIframe.style = 'width: 100%; height: 100%; display: block; border: 0;'
     } catch (error) {
       console.error('Error mounting IIB. Running fallback.', error)
       targetWrap.style = ''
-      targetIframe.style = 'width: 100%;height:100vh'
+      targetIframe.style = 'width: 100%; height: calc(100vh - 140px); display: block; border: 0;'
     }
   }
 
@@ -372,27 +384,28 @@ Promise.resolve().then(async () => {
       return true
     }
     wrap = currentWrap
-    wrap.childNodes.forEach((v) => wrap.removeChild(v))
     iframe = document.createElement('iframe')
     iframe.srcdoc = html
-    iframe.style = 'width: 100%;height:100vh'
-    wrap.appendChild(iframe)
+    iframe.style = 'width: 100%; height: 100%; display: block; border: 0;'
+    wrap.replaceChildren(iframe)
+    requestAnimationFrame(() => applyLayout(wrap, iframe))
     return true
   }
 
+  const syncIibLayout = () => {
+    if (isIibTabActive() && ensureIframeMounted()) {
+      requestAnimationFrame(() => applyLayout(wrap, iframe))
+    }
+  }
+
+  onUiTabChange(syncIibLayout)
+  window.addEventListener('resize', syncIibLayout)
+
   await asyncCheck(() => gradioApp().querySelector(containerSelector), 500, Infinity)
   ensureIframeMounted()
-
-  onUiTabChange(() => {
-    const el =
-      (typeof get_uiCurrentTabContent === 'function' && get_uiCurrentTabContent()) ||
-      gradioApp().querySelector('#tabs [role="tabpanel"][id^=tab_]:not([style*="display: none"]):not([hidden])')
-    if (el?.id.includes('infinite-image-browsing')) {
-      if (ensureIframeMounted()) {
-        applyLayout(wrap, iframe)
-      }
-    }
-  })
+  if (isIibTabActive()) {
+    requestAnimationFrame(() => applyLayout(wrap, iframe))
+  }
 
   const IIB_container_id = [Date.now(), Math.random()].join()
   window.IIB_container_id = IIB_container_id
