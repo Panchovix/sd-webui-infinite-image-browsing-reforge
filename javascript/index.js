@@ -316,14 +316,28 @@ Promise.resolve().then(async () => {
     return target
   }
   
+  const getTopLevelTabButtons = () => {
+    const tabRoot = gradioApp().querySelector('#tabs')
+    if (!tabRoot) return []
+    const tablist = tabRoot.querySelector('[role="tablist"], .tab-nav')
+    if (tablist) {
+      return Array.from(tablist.querySelectorAll('button[role="tab"], button'))
+    }
+    return Array.from(tabRoot.querySelectorAll('button'))
+  }
+
   const getTabIdxById = (id) => {
-    const tabList = gradioApp().querySelectorAll('#tabs > .tabitem[id^=tab_]')
+    const buttons = getTopLevelTabButtons()
+    const btnIdx = buttons.findIndex((b) => b.id && b.id.includes(id))
+    if (btnIdx >= 0) return btnIdx
+    const tabList = gradioApp().querySelectorAll('#tabs [role="tabpanel"][id^=tab_], #tabs > .tabitem[id^=tab_]')
     return Array.from(tabList).findIndex((v) => v.id.includes(id))
   }
 
   const switch2targetTab = (idx) => {
     try {
-      gradioApp().querySelector('#tabs').querySelectorAll('button')[idx].click()
+      const buttons = getTopLevelTabButtons()
+      buttons[idx]?.click()
     } catch (error) {
       console.error(error)
     }
@@ -338,42 +352,67 @@ Promise.resolve().then(async () => {
   }
 
   /**
-   * @type {HTMLDivElement}
+   * @type {HTMLDivElement | null}
    */
-  const wrap = await asyncCheck(() => gradioApp().querySelector(containerSelector), 500, Infinity)
-  wrap.childNodes.forEach((v) => wrap.removeChild(v))
-  const iframe = document.createElement('iframe')
-  iframe.srcdoc = html
-  iframe.style = 'width: 100%;height:100vh'
-  wrap.appendChild(iframe)
+  let wrap = null
+  /**
+   * @type {HTMLIFrameElement | null}
+   */
+  let iframe = null
 
-  if (shouldMaximize) {
-    onUiTabChange(() => {
-      const el = get_uiCurrentTabContent()
-      if (el?.id.includes('infinite-image-browsing')) {
-        try {
-          const iibTop = gradioApp().querySelector('#iib_top')
-          if (!iibTop) {
-            throw new Error('element \'#iib_top\' is not found')
-          }
-          const topRect = iibTop.getBoundingClientRect()
-          wrap.style = `
-            top:${Math.max(isLobe() ? 32 : 128, topRect.top) - 10}px;
-            position: fixed;
-            left: 10px;
-            right: 10px;
-            z-index: 100;
-            width: unset;
-            bottom: 10px;`
-          iframe.style = 'width: 100%;height:100%'
-        } catch (error) {
-          console.error('Error mounting IIB. Running fallback.', error)
-          wrap.style = ''
-          iframe.style = 'width: 100%;height:100vh'
-        }
+  const applyLayout = (targetWrap, targetIframe) => {
+    if (!shouldMaximize || !targetWrap || !targetIframe) return
+    try {
+      const iibTop = gradioApp().querySelector('#iib_top')
+      if (!iibTop) {
+        throw new Error('element \'#iib_top\' is not found')
       }
-    })
+      const topRect = iibTop.getBoundingClientRect()
+      targetWrap.style = `
+        top:${Math.max(isLobe() ? 32 : 128, topRect.top) - 10}px;
+        position: fixed;
+        left: 10px;
+        right: 10px;
+        z-index: 100;
+        width: unset;
+        bottom: 10px;`
+      targetIframe.style = 'width: 100%;height:100%'
+    } catch (error) {
+      console.error('Error mounting IIB. Running fallback.', error)
+      targetWrap.style = ''
+      targetIframe.style = 'width: 100%;height:100vh'
+    }
   }
+
+  const ensureIframeMounted = () => {
+    const currentWrap = gradioApp().querySelector(containerSelector)
+    if (!currentWrap) return false
+    const existingIframe = currentWrap.querySelector('iframe')
+    if (currentWrap === wrap && existingIframe && existingIframe === iframe) {
+      return true
+    }
+    wrap = currentWrap
+    wrap.childNodes.forEach((v) => wrap.removeChild(v))
+    iframe = document.createElement('iframe')
+    iframe.srcdoc = html
+    iframe.style = 'width: 100%;height:100vh'
+    wrap.appendChild(iframe)
+    return true
+  }
+
+  await asyncCheck(() => gradioApp().querySelector(containerSelector), 500, Infinity)
+  ensureIframeMounted()
+
+  onUiTabChange(() => {
+    const el =
+      (typeof get_uiCurrentTabContent === 'function' && get_uiCurrentTabContent()) ||
+      gradioApp().querySelector('#tabs [role="tabpanel"][id^=tab_]:not([style*="display: none"]):not([hidden])')
+    if (el?.id.includes('infinite-image-browsing')) {
+      if (ensureIframeMounted()) {
+        applyLayout(wrap, iframe)
+      }
+    }
+  })
 
   const IIB_container_id = [Date.now(), Math.random()].join()
   window.IIB_container_id = IIB_container_id
@@ -391,20 +430,24 @@ Promise.resolve().then(async () => {
     switch (data.event) {
       case 'click_hidden_button': {
         const btn = gradioApp().querySelector(`#${data.btnEleId}`)
-        btn.click()
+        btn?.click()
         break
       }
       case 'send_to_control_net': {
         data.type === 'img2img' ? window.switch_to_img2img() : window.switch_to_txt2img()
         await delay(100)
-        const cn = appDoc.querySelector(`#${data.type}_controlnet`)
-        const wrap = cn.querySelector('.label-wrap')
-        if (!wrap.className.includes('open')) {
-          wrap.click()
-          await delay(100)
+        const cn = await asyncCheck(
+          () => appDoc.querySelector(`#${data.type}_controlnet`) || appDoc.querySelector(`#tab_${data.type} #controlnet`),
+          50,
+          3000,
+        )
+        const cnWrap = cn?.querySelector('button.label-wrap, .label-wrap')
+        if (cnWrap && cnWrap.getAttribute('aria-expanded') !== 'true' && !cnWrap.className.includes('open')) {
+          cnWrap.click()
+          await delay(150)
         }
-        wrap.scrollIntoView()
-        wrap.dispatchEvent(await createPasteEvent(data.url))
+        cnWrap?.scrollIntoView()
+        cnWrap?.dispatchEvent(await createPasteEvent(data.url))
         break
       }
       case 'send_to_outpaint': {
