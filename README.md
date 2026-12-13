@@ -1,13 +1,12 @@
+# Infinite Image Browsing (IIB)
+
+<img src="vue/src-tauri/icons/128x128@2x.png" alt="IIB icon" width="128" height="128" align="right" />
+
+[中文文档](./README-zh.md) · [Change log](./CHANGELOG.md) · [Installation / Running](#installation--running)
+
 > This fork of [Infinite Image Browsing](https://github.com/zanllp/infinite-image-browsing) targets [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge) on Gradio 6. It retains the embedded browser and comparison tools from [abzaloff's Forge Neo port](https://github.com/abzaloff/infinite-image-browsing).
 
 > ✨ **New from the same author**: [SpindleStudio](https://github.com/zanllp/SpindleStudio) — a Threads-style parallel image generation studio. Its images carry SD WebUI–compatible metadata and are indexed by IIB out of the box.
-
-[中文文档](./README-zh.md)
-[Change log](./CHANGELOG.md)
-[Installation / Running](#installation--running)
-
-
-#  Infinite Image Browsing (IIB)
 
 ### Software Support and Development Progress Overview
 | Software               | Support          | Provided by |

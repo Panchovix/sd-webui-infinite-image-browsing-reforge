@@ -10,18 +10,18 @@ Promise.resolve().then(async () => {
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Expires" content="0" />
     <meta charset="UTF-8" />
-    <link rel="icon" href="/favicon.ico" />
+    <link rel="icon" type="image/png" href="/infinite_image_browsing/fe-static/assets/32x32-Bjl7m4Mz.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Infinite Image Browsing</title>
-    <script type="module" crossorigin src="/infinite_image_browsing/fe-static/assets/index-0b7e1d7d.js"></script>
-    <link rel="stylesheet" href="/infinite_image_browsing/fe-static/assets/index-e4f242b2.css">
+    <script type="module" crossorigin src="/infinite_image_browsing/fe-static/assets/index-Bph-GJQR.js"></script>
+    <link rel="modulepreload" crossorigin href="/infinite_image_browsing/fe-static/assets/rolldown-runtime-BLXQ4ufn.js">
+    <link rel="stylesheet" crossorigin href="/infinite_image_browsing/fe-static/assets/index-DJHTLRaf.css">
   </head>
 
   <body>
     <div id="zanllp_dev_gradio_fe">
       It seems to have failed to load. You can try refreshing the page. <br> If that doesn't work, click on <a href="https://github.com/zanllp/sd-webui-infinite-image-browsing/issues/90" target="_blank" >FAQ</a> for help</div>
     </div>
-    
   </body>
 </html>
 `
