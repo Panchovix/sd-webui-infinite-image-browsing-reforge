@@ -1,19 +1,20 @@
 <script lang="ts" setup>
 import fileItemCell from '@/components/FileItem.vue'
-import '@zanllp/vue-virtual-scroller/dist/vue-virtual-scroller.css'
-// @ts-ignore
-import { RecycleScroller } from '@zanllp/vue-virtual-scroller'
-import { toImageUrl } from '@/util/file'
+import { RecycleScroller } from '@/components/recycleScroller'
+import FullscreenPreview from '@/page/fileTransfer/FullscreenPreview.vue'
 import { getImagesByTags, type MatchImageByTagsReq } from '@/api/db'
 import { nextTick, watch, ref } from 'vue'
 import { copy2clipboardI18n } from '@/util'
-import fullScreenContextMenu from '@/page/fileTransfer/fullScreenContextMenu.vue'
-import { LeftCircleOutlined, RightCircleOutlined } from '@/icon'
+import { LeftCircleOutlined, RightCircleOutlined, ReloadOutlined } from '@/icon'
 import { useImageSearch, createImageSearchIter } from './hook'
 import { openRebuildImageIndexModal } from '@/components/functionalCallableComp'
 import { useGlobalStore } from '@/store/useGlobalStore'
 import { useKeepMultiSelect } from '../fileTransfer/hook'
 import { openTiktokViewWithFiles } from '@/util/tiktokHelper'
+import { useBackgroundMaintenance } from '@/composables/useBackgroundMaintenance'
+
+// 后台静默维护开启时，手动索引入口统一收进全局设置/后台维护弹窗，搜索页不再重复露出。
+const { enabled: backgroundMaintenanceEnabled } = useBackgroundMaintenance()
 
 const props = defineProps<{
   tabIdx: number
@@ -62,13 +63,31 @@ const {
   getGenDiffWatchDep
 } = useImageSearch(iter)
 
+const reloadResults = async () => {
+  await iter.reset()
+  await nextTick()
+  scroller.value?.scrollToItem(0)
+  onScroll() // 重新获取
+}
+
+/** 视图 headerbar 的手动刷新：按当前条件重新拉一遍结果 */
+const refreshing = ref(false)
+const refresh = async () => {
+  if (refreshing.value) {
+    return
+  }
+  refreshing.value = true
+  try {
+    await reloadResults()
+  } finally {
+    refreshing.value = false
+  }
+}
+
 watch(
   () => props.selectedTagIds,
   async () => {
-    await iter.reset()
-    await nextTick()
-    scroller.value?.scrollToItem(0)
-    onScroll() // 重新获取
+    await reloadResults()
   },
   { immediate: true }
 )
@@ -77,10 +96,7 @@ watch(
 watch(
   randomSort,
   async () => {
-    await iter.reset()
-    await nextTick()
-    scroller.value?.scrollToItem(0)
-    onScroll() // 重新获取
+    await reloadResults()
   }
 )
 
@@ -135,6 +151,10 @@ const onTiktokViewClick = () => {
         <a-button @click="onTiktokViewClick" :disabled="!images?.length">{{ $t('tiktokView') }}</a-button>
         <a-button @click="saveLoadedFileAsJson">{{ $t('saveLoadedImageAsJson') }}</a-button>
         <a-button @click="saveAllFileAsJson">{{ $t('saveAllAsJson') }}</a-button>
+        <a-button class="action-bar-right" :loading="refreshing" :title="$t('refreshImageView')" @click="refresh">
+          <template #icon><ReloadOutlined /></template>
+          {{ $t('refresh') }}
+        </a-button>
 
       </div>
       <RecycleScroller
@@ -151,9 +171,10 @@ const onTiktokViewClick = () => {
         <template #after>
           <div style="padding: 16px 0 512px;"/>
         </template>
-        <template v-slot="{ item: file, index: idx }">
+        <template v-slot="{ item: file, index: idx, active }">
           <file-item-cell
             :idx="idx"
+            :active="active"
             :file="file"
             :cell-width="cellWidth"
             v-model:show-menu-idx="showMenuIdx"
@@ -161,12 +182,9 @@ const onTiktokViewClick = () => {
             @dragend="onFileDragEnd"
             @file-item-click="onFileItemClick"
             @tiktok-view="(_file, idx) => openTiktokViewWithFiles(images, idx)"
-            :full-screen-preview-image-url="
-              images[previewIdx] ? toImageUrl(images[previewIdx]) : ''
-            "
             :selected="multiSelectedIdxs.includes(idx)"
+            :enable-builtin-preview="false"
             @context-menu-click="onContextMenuClickU"
-            @preview-visible-change="onPreviewVisibleChange"
             :is-selected-mutil-files="multiSelectedIdxs.length > 1"
             :enable-change-indicator="changeIndchecked"
             :seed-change-checked="seedChangeChecked"
@@ -177,8 +195,8 @@ const onTiktokViewClick = () => {
       </RecycleScroller>
       <div v-else-if="iter.load && selectedTagIds.and_tags.length === 1 && !selectedTagIds.folder_paths_str?.trim()">
         <div class="no-res-hint">
-          <p class="hint">{{ $t('tagSearchNoResultsMessage') }}</p>
-          <AButton @click="openRebuildImageIndexModal()" type="primary">{{ $t('rebuildImageIndex') }}</AButton>
+          <p class="hint">{{ backgroundMaintenanceEnabled ? $t('fuzzy-search-noResults') : $t('tagSearchNoResultsMessage') }}</p>
+          <AButton v-if="!backgroundMaintenanceEnabled" @click="openRebuildImageIndexModal()" type="primary">{{ $t('rebuildImageIndex') }}</AButton>
         </div>
       </div>
       <div v-if="previewing" class="preview-switch">
@@ -192,12 +210,8 @@ const onTiktokViewClick = () => {
         />
       </div>
     </ASpin>
-    <fullScreenContextMenu
-      v-if="previewing && images && images[previewIdx]"
-      :file="images[previewIdx]"
-      :idx="previewIdx"
-      @context-menu-click="onContextMenuClickU"
-    />
+    <FullscreenPreview :files="images" :preview-idx="previewIdx" :previewing="previewing"
+      @visible-change="onPreviewVisibleChange" />
   </div>
 </template>
 <style scoped lang="scss">
@@ -212,6 +226,9 @@ const onTiktokViewClick = () => {
     padding: 4px;
     &>* {
       flex-wrap: wrap;
+    }
+    .action-bar-right {
+      margin-left: auto;
     }
   }
 

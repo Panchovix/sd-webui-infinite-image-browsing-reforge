@@ -10,8 +10,10 @@ import edgeTrigger from './edgeTrigger.vue'
 import { t } from '@/i18n'
 import { tryOnMounted, useDocumentVisibility, type Fn } from '@vueuse/core'
 import ImgSliDrawer from '../ImgSli/ImgSliDrawer.vue'
+import { useInfoPanelStore } from '@/store/useInfoPanelStore'
 
-
+const WorkspaceInfoPanel = defineAsyncComponent(() => import('./WorkspaceInfoPanel.vue'))
+const panel = useInfoPanelStore()
 
 const global = useGlobalStore()
 const compMap: Record<TabPane['type'], ReturnType<typeof defineAsyncComponent>> = {
@@ -32,6 +34,9 @@ const compMap: Record<TabPane['type'], ReturnType<typeof defineAsyncComponent>> 
   'grid-view': defineAsyncComponent(() => import('@/page/gridView/gridView.vue')),
   'workspace-snapshot': defineAsyncComponent(() => import('@/page/WorkspeaceSnapshot/index.vue')),
   'random-image': defineAsyncComponent(() => import('@/page/randomImage/randomImage.vue')),
+  'trend': defineAsyncComponent(() => import('@/page/Trend/TrendPanel.vue')),
+  'image-groups': defineAsyncComponent(() => import('@/page/ImageGroups/ImageGroups.vue')),
+  'image-variants': defineAsyncComponent(() => import('@/page/ImageGroups/ImageGroups.vue')),
 }
 const onEdit = (idx: number, targetKey: any, action: string) => {
   const tab = global.tabList[idx]
@@ -90,6 +95,11 @@ watch(
 const emitReturnToIIB = debounce(() => globalEvents.emit('returnToIIB'), 100)
 
 tryOnMounted(async () => {
+  // 桌面版/独立页没有 WebUI 的父级 tab（window.parent === window），
+  // 不必空等 30s 再打一条 "watch tab change failed"。
+  if (window.parent === window) {
+    return
+  }
   const par = window.parent as Window & { get_uiCurrentTabContent (): undefined | HTMLButtonElement, onUiTabChange (cb: Fn): void }
   if (!await asyncCheck(() => par?.onUiTabChange, 200, 30_000)) {
     console.log('watch tab change failed')
@@ -106,7 +116,7 @@ watch(useDocumentVisibility(), v => v && emitReturnToIIB())
 
 </script>
 <template>
-  <div ref="container">
+  <div ref="container" :class="{ 'has-info-panel': panel.docked }">
     <splitpanes class="default-theme">
       <pane v-for="(tab, tabIdx) in global.tabList" :key="tab.id">
         <edge-trigger :tabIdx="tabIdx">
@@ -118,10 +128,21 @@ watch(useDocumentVisibility(), v => v && emitReturnToIIB())
         </edge-trigger>
       </pane>
     </splitpanes>
+    <WorkspaceInfoPanel v-if="global.conf && panel.visible" />
     <img-sli-drawer />
   </div>
 </template>
 <style scoped lang="scss">
+.has-info-panel {
+  padding-right: var(--iib-lr-layout-container-offset);
+
+  > .splitpanes {
+    overflow: hidden;
+    border-radius: 0 var(--iib-workspace-radius) var(--iib-workspace-radius) 0;
+    box-shadow: 0 0 0 1px var(--iib-workspace-outline), 0 2px 6px #17233b12;
+  }
+}
+
 :deep() .splitpanes {
   .splitpanes__splitter {
     background: var(--zp-primary-background);

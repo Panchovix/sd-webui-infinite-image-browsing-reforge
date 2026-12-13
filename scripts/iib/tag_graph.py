@@ -13,7 +13,12 @@ from pydantic import BaseModel
 from fastapi import Depends, FastAPI, HTTPException
 
 from scripts.iib.db.datamodel import DataBase, GlobalSetting
-from scripts.iib.tool import normalize_output_lang, accumulate_streaming_response
+from scripts.iib.tool import (
+    normalize_output_lang,
+    accumulate_streaming_response,
+    json_response_formats,
+    post_chat_with_response_format_fallback,
+)
 from scripts.iib.logger import logger
 
 # Cache version for tag abstraction - increment to invalidate all caches
@@ -21,10 +26,99 @@ TAG_ABSTRACTION_CACHE_VERSION = 2.1
 TAG_GRAPH_CACHE_VERSION = 1
 _MAX_TAGS_FOR_LLM = int(os.getenv("IIB_TAG_GRAPH_MAX_TAGS_FOR_LLM", "500") or "500")
 _TOPK_TAGS_FOR_LLM = int(os.getenv("IIB_TAG_GRAPH_TOPK_TAGS_FOR_LLM", "500") or "500")
+
+
+def _md5_json(obj) -> str:
+    return hashlib.md5(json.dumps(obj, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def graph_cache_key(topic_cluster_cache_key: str, lang: str) -> str:
+    """One graph cache entry per clustering cache entry and language.
+
+    Rebuilding the graph overwrites this entry, so entries do not pile up when
+    the clustering result or the settings change.
+    """
+    key_hash = _md5_json({"topic_cluster_cache_key": topic_cluster_cache_key, "lang": lang})
+    return f"tag_graph_v{TAG_GRAPH_CACHE_VERSION}_{key_hash}"
+
+
+def graph_cache_fingerprint(result, lang: str, ai_model: str, llm_available: bool) -> str:
+    """Everything the graph is built from; a cached graph is used only if this matches."""
+    return _md5_json(
+        {
+            "graph_v": TAG_GRAPH_CACHE_VERSION,
+            "abstraction_v": TAG_ABSTRACTION_CACHE_VERSION,
+            "result": _md5_json(result),
+            "lang": lang,
+            "ai_model": str(ai_model or ""),
+            "llm": bool(llm_available),
+            "topk": _TOPK_TAGS_FOR_LLM,
+            "max_tags": _MAX_TAGS_FOR_LLM,
+        }
+    )
 _LLM_REQUEST_TIMEOUT_SEC = int(os.getenv("IIB_TAG_GRAPH_LLM_TIMEOUT_SEC", "180") or "180")
 _LLM_MAX_ATTEMPTS = int(os.getenv("IIB_TAG_GRAPH_LLM_MAX_ATTEMPTS", "5") or "5")
 
- 
+# JSON Schema for llama.cpp grammar-constrained decoding.
+# Enforces valid JSON structure so weak models can't produce broken output.
+# llama.cpp converts this to a GBNF grammar at inference time.
+TAG_GRAPH_JSON_SCHEMA = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+        "layers": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "level": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2
+                    },
+                    "groups": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {
+                                    "type": "string",
+                                    "minLength": 1
+                                },
+                                "label": {
+                                    "type": "string",
+                                    "minLength": 1
+                                },
+                                "tags": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string"
+                                    }
+                                },
+                                "categories": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "string"
+                                    }
+                                }
+                            },
+                            "required": ["id", "label"],
+                            "additionalProperties": False
+                        }
+                    }
+                },
+                "required": ["level", "groups"],
+                "additionalProperties": False
+            }
+        }
+    },
+    "required": ["layers"],
+    "additionalProperties": False
+}
+
+
 class TagGraphReq(BaseModel):
     folder_paths: List[str]
     lang: Optional[str] = "en"  # Language for LLM output
@@ -114,11 +208,13 @@ GUIDELINES:
 3. Every tag must belong to exactly ONE Level 1 category
 4. Use {normalized_lang} for all category labels
 5. Category IDs must be simple lowercase (e.g., "style", "char", "scene1")
-
-OUTPUT ONLY VALID JSON - NO markdown, NO explanations, NO extra text:
+6. Level 1 groups use "tags" field (list of tag strings)
+7. Level 2 groups use "categories" field (list of Level 1 group IDs)
+8. OUTPUT ONLY VALID JSON - NO markdown, NO explanations, NO extra text:
 {{"layers":[{{"level":1,"groups":[{{"id":"cat1","label":"Label1","tags":["tag1"]}},{{"id":"cat2","label":"Label2","tags":["tag2"]}}]}},{{"level":2,"groups":[{{"id":"super1","label":"SuperLabel","categories":["cat1","cat2"]}}]}}]}}
 
-If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }}"""
+If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }}
+"""
 
             user_prompt = f"Tags to categorize:\n{', '.join(tags)}"
 
@@ -132,6 +228,8 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
                 "max_tokens": 32768,
                 "stream": True,
             }
+            response_formats = json_response_formats("tag_graph", TAG_GRAPH_JSON_SCHEMA)
+            payload["response_format"] = response_formats[0]
 
             request_id = f"tg_{int(time.time() * 1000)}_{os.getpid()}"
             logger.info(
@@ -146,9 +244,11 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
             full_response_content = ""
             for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
                 try:
-                    resp = requests.post(
+                    resp = post_chat_with_response_format_fallback(
                         url,
-                        json=payload,
+                        payload,
+                        response_formats,
+                        log_prefix=f"[tag_graph][{request_id}]",
                         headers=headers,
                         timeout=_LLM_REQUEST_TIMEOUT_SEC,
                         stream=True,
@@ -250,7 +350,7 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
             )
 
         return await asyncio.to_thread(_call_sync)
- 
+
     @app.post(
         f"{db_api_base}/cluster_tag_graph",
         dependencies=[Depends(verify_secret)],
@@ -324,37 +424,39 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
             str(req.lang or ""),
         )
 
- 
 
-        # Graph cache (best-effort): cache by topic_cluster_cache_key + lang + version.
-        graph_cache_key = None
+
+        # Graph cache (best-effort): one entry per topic_cluster_cache_key + lang,
+        # used only while the fingerprint of its inputs still matches.
+        graph_key = None
+        graph_fingerprint = None
         if topic_cluster_cache_key:
             try:
-                graph_cache_key_hash = hashlib.md5(
-                    json.dumps(
-                        {
-                            "v": TAG_GRAPH_CACHE_VERSION,
-                            "topic_cluster_cache_key": topic_cluster_cache_key,
-                            "lang": str(req.lang or ""),
-                        },
-                        ensure_ascii=False,
-                        sort_keys=True,
-                    ).encode("utf-8")
-                ).hexdigest()
-                graph_cache_key = f"tag_graph_v{TAG_GRAPH_CACHE_VERSION}_{graph_cache_key_hash}"
-                cached_graph = GlobalSetting.get_setting(conn, graph_cache_key)
-                if cached_graph:
-                    cached_graph_obj = json.loads(cached_graph) if isinstance(cached_graph, str) else cached_graph
-                    if isinstance(cached_graph_obj, dict) and "layers" in cached_graph_obj and "links" in cached_graph_obj:
-                        cached_graph_obj.setdefault("stats", {})
-                        if isinstance(cached_graph_obj["stats"], dict):
-                            cached_graph_obj["stats"].setdefault("topic_cluster_cache_key", topic_cluster_cache_key)
-                        logger.info(
-                            "[tag_graph] cache_hit topic_cluster_cache_key=%s cost_ms=%s",
-                            topic_cluster_cache_key,
-                            int((time.time() - t0) * 1000),
-                        )
-                        return cached_graph_obj
+                lang_key = str(req.lang or "")
+                graph_key = graph_cache_key(topic_cluster_cache_key, lang_key)
+                graph_fingerprint = graph_cache_fingerprint(
+                    result, lang_key, ai_model, bool(openai_api_key) and bool(openai_base_url)
+                )
+                cached = GlobalSetting.get_setting(conn, graph_key)
+                if isinstance(cached, str):
+                    cached = json.loads(cached)
+                cached_graph_obj = cached.get("graph") if isinstance(cached, dict) else None
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("fingerprint") == graph_fingerprint
+                    and isinstance(cached_graph_obj, dict)
+                    and "layers" in cached_graph_obj
+                    and "links" in cached_graph_obj
+                ):
+                    cached_graph_obj.setdefault("stats", {})
+                    if isinstance(cached_graph_obj["stats"], dict):
+                        cached_graph_obj["stats"].setdefault("topic_cluster_cache_key", topic_cluster_cache_key)
+                    logger.info(
+                        "[tag_graph] cache_hit topic_cluster_cache_key=%s cost_ms=%s",
+                        topic_cluster_cache_key,
+                        int((time.time() - t0) * 1000),
+                    )
+                    return cached_graph_obj
             except Exception:
                 pass
 
@@ -484,7 +586,6 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
             lang = req.lang or "en"
 
             # Generate cache key for this set of tags (with version)
-            import hashlib
             tags_sorted = sorted(llm_tags_set)
             cache_input = f"v{TAG_ABSTRACTION_CACHE_VERSION}|{ai_model}|{lang}|topk={len(tags_sorted)}|{','.join(tags_sorted)}"
             cache_key_hash = hashlib.md5(cache_input.encode()).hexdigest()
@@ -638,9 +739,13 @@ If unsure about Level 2, OMIT it entirely. Start response with {{ and end with }
         ).dict()
 
         # Save graph cache (best-effort)
-        if graph_cache_key:
+        if graph_key:
             try:
-                GlobalSetting.save_setting(conn, graph_cache_key, json.dumps(resp_obj, ensure_ascii=False))
+                GlobalSetting.save_setting(
+                    conn,
+                    graph_key,
+                    json.dumps({"fingerprint": graph_fingerprint, "graph": resp_obj}, ensure_ascii=False),
+                )
                 conn.commit()
             except Exception:
                 pass

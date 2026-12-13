@@ -1,19 +1,24 @@
 <script setup lang="ts">
-import { FileOutlined, FolderOpenOutlined, EllipsisOutlined, HeartOutlined, HeartFilled, DragOutlined } from '@/icon'
+import {
+  FileOutlined, FolderOpenOutlined, EllipsisOutlined, HeartOutlined, HeartFilled, DragOutlined,
+  EyeOutlined, FileTextOutlined, FilePdfOutlined, FileMarkdownOutlined, FileZipOutlined, FileImageOutlined
+} from '@/icon'
 import { useGlobalStore } from '@/store/useGlobalStore'
 import { fallbackImage, ok } from 'vue3-ts-util'
 import type { FileNodeInfo } from '@/api/files'
-import { isImageFile, isVideoFile, isAudioFile } from '@/util'
+import { isImageFile, isVideoFile, isAudioFile, formatDuration } from '@/util'
 import { toImageThumbnailUrl, toVideoCoverUrl, toRawFileUrl } from '@/util/file'
+import { getCachedVideoDuration, loadVideoDuration } from '@/util/videoDuration'
 import type { MenuInfo } from 'ant-design-vue/lib/menu/src/interface'
-import { computed, ref, nextTick, watch } from 'vue'
+import { computed, inject, ref, nextTick, watch, onBeforeUnmount } from 'vue'
+import { infoPanelSourceKey, useInfoPanelStore } from '@/store/useInfoPanelStore'
 import ContextMenu from './ContextMenu.vue'
 import ChangeIndicator from './ChangeIndicator.vue'
 import DraggableImage from './DraggableImage.vue'
 import { useTagStore } from '@/store/useTagStore'
 import { CloseCircleOutlined, StarFilled, StarOutlined } from '@/icon'
 import { Tag } from '@/api/db'
-import { openVideoModal, openAudioModal } from './functionalCallableComp'
+import { openVideoModal, openAudioModal, openFilePreviewModal, getFilePreviewKind } from './functionalCallableComp'
 import type { GenDiffInfo } from '@/api/files'
 import { play } from '@/icon'
 import { Top4MediaInfo } from '@/api'
@@ -26,6 +31,8 @@ const { t } = useI18n()
 
 const global = useGlobalStore()
 const tagStore = useTagStore()
+const panel = useInfoPanelStore()
+const panelSource = inject(infoPanelSourceKey, undefined)
 
 const props = withDefaults(
   defineProps<{
@@ -33,8 +40,12 @@ const props = withDefaults(
     idx: number
     selected?: boolean
     showMenuIdx?: number
+    /** RecycleScroller slot prop `active`: false while this view sits unused in the pool (stale file/idx) */
+    active?: boolean
     cellWidth: number
     fullScreenPreviewImageUrl?: string
+    /** 是否使用 a-image 自带的全屏预览；使用应用级 FullscreenPreview 的页面需要关掉 */
+    enableBuiltinPreview?: boolean
     enableRightClickMenu?: boolean,
     enableCloseIcon?: boolean,
     isSelectedMutilFiles?: boolean
@@ -46,7 +57,7 @@ const props = withDefaults(
     getGenDiffWatchDep?: (idx: number) => any
   }>(),
   {
-    selected: false, enableRightClickMenu: true, enableCloseIcon: false
+    selected: false, enableRightClickMenu: true, enableCloseIcon: false, enableBuiltinPreview: true, active: true
   }
 )
 
@@ -76,6 +87,17 @@ const emit = defineEmits<{
   'tiktokView': [file: FileNodeInfo, idx: number]
 }>()
 
+/**
+ * `active` 变 false 只把菜单藏起来，`showMenuIdx` 仍留着旧 idx；这个 view 被
+ * 复用成新 idx 后，另一个文件会带着同一个 idx 变成 active，菜单就在它身上自己弹出来。
+ * 停用时顺手把状态清掉，别指望 a-dropdown 回吐 update:visible（受控 visible 变化不 emit）。
+ */
+watch(() => props.active, (active) => {
+  if (!active && props.showMenuIdx === props.idx) {
+    emit('update:showMenuIdx', -1)
+  }
+})
+
 const customTags = computed(() => {
   return tagStore.tagMap.get(props.file.fullpath) ?? []
 })
@@ -84,6 +106,32 @@ const imageSrc = computed(() => {
   const r = global.gridThumbnailResolution
   return global.enableThumbnail ? toImageThumbnailUrl(props.file, [r, r].join('x')) : toRawFileUrl(props.file)
 })
+
+const imageContainerRef = ref<HTMLElement | null>(null)
+const isImageNearViewport = ref(false)
+const lazyImageSrc = computed(() => isImageNearViewport.value ? imageSrc.value : undefined)
+let imageObserver: IntersectionObserver | undefined
+
+watch(imageContainerRef, (el) => {
+  imageObserver?.disconnect()
+  imageObserver = undefined
+  if (!el || isImageNearViewport.value) return
+
+  if (!('IntersectionObserver' in window)) {
+    isImageNearViewport.value = true
+    return
+  }
+
+  imageObserver = new IntersectionObserver((entries) => {
+    if (!entries.some(entry => entry.isIntersecting)) return
+    isImageNearViewport.value = true
+    imageObserver?.disconnect()
+    imageObserver = undefined
+  }, { rootMargin: '400px 0px' })
+  imageObserver.observe(el)
+}, { flush: 'post' })
+
+onBeforeUnmount(() => imageObserver?.disconnect())
 
 const tags = computed(() => {
   return (global.conf?.all_custom_tags ?? []).reduce((p, c) => {
@@ -188,8 +236,96 @@ const handleDrop = (event: DragEvent) => {
   emit('dropToFolder', event, props.file, props.idx)
 }
 
+// 非图片/视频/音频的文件，点击后会打开统一的预览 modal
+const previewable = computed(() =>
+  props.file.type === 'file' &&
+  !isImageFile(props.file.name) &&
+  !isVideoFile(props.file.name) &&
+  !isAudioFile(props.file.name)
+)
+
+const previewHintKey = computed<'filePreviewHint' | 'fileOpenHint'>(() =>
+  getFilePreviewKind(props.file.name) === 'other' ? 'fileOpenHint' : 'filePreviewHint'
+)
+
+const archiveExts = ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2', 'xz']
+
+// 按文件类型给个直观的图标，让用户知道这是个能打开的文件
+const fileTypeIcon = computed(() => {
+  const ext = props.file.name.split('.').pop()?.toLowerCase() ?? ''
+  const kind = getFilePreviewKind(props.file.name)
+  if (archiveExts.includes(ext)) {
+    return FileZipOutlined
+  }
+  if (kind === 'pdf') {
+    return FilePdfOutlined
+  }
+  if (['md', 'markdown'].includes(ext)) {
+    return FileMarkdownOutlined
+  }
+  if (kind === 'image') {
+    return FileImageOutlined
+  }
+  if (kind === 'text') {
+    return FileTextOutlined
+  }
+  return FileOutlined
+})
+
+// 视频时长懒加载：只在信息行可见时探测，缓存/限流都在 util 里
+const videoDuration = ref<number | null>(null)
+let videoDurationTimer: number | undefined
+
+const syncVideoDuration = () => {
+  window.clearTimeout(videoDurationTimer)
+  if (!isVideoFile(props.file.name)) {
+    videoDuration.value = null
+    return
+  }
+  const cached = getCachedVideoDuration(props.file)
+  if (cached !== undefined) {
+    videoDuration.value = cached
+    return
+  }
+  videoDuration.value = null
+  // 延迟一点再探测，快速滚动时不至于每个 cell 都打请求
+  const target = props.file
+  videoDurationTimer = window.setTimeout(() => {
+    loadVideoDuration(target).then((duration) => {
+      // cell 被复用成别的文件时丢弃这次结果
+      if (props.file.fullpath === target.fullpath && props.file.date === target.date) {
+        videoDuration.value = duration
+      }
+    })
+  }, 200)
+}
+
+watch(
+  [() => props.file.fullpath, () => props.file.date, () => props.cellWidth],
+  syncVideoDuration,
+  { immediate: true }
+)
+
+onBeforeUnmount(() => window.clearTimeout(videoDurationTimer))
+
 // 处理文件点击事件
+const panelSelected = computed(() => panel.docked && panel.isSelected(props.file, panelSource))
 const handleFileClick = (event: MouseEvent) => {
+  const { file, idx } = props
+  if (panel.docked && file.type === 'file' && (isImageFile(file.name) || isVideoFile(file.name))) {
+    if ((event.target as Element).closest('.more, .close-icon, .inline-play-overlay, video')) return
+    if (event.shiftKey || event.ctrlKey || event.metaKey) {
+      emit('fileItemClick', event, file, idx)
+      return
+    }
+    // Select immediately; only the second click continues to the original preview handler.
+    if (event.detail !== 2 || !panelSelected.value) {
+      panel.select(file, idx, panelSource)
+      event.preventDefault()
+      if (props.enableBuiltinPreview) event.stopPropagation()
+      return
+    }
+  }
   // 检查magic switch是否开启且是图片文件（视频有自己的处理逻辑）
   if (global.magicSwitchTiktokView && props.file.type === 'file' && isImageFile(props.file.name)) {
     // 阻止事件传播，防止 a-image 组件也触发预览
@@ -197,9 +333,19 @@ const handleFileClick = (event: MouseEvent) => {
     event.preventDefault()
     // 直接触发TikTok视图
     emit('tiktokView', props.file, props.idx)
-    setTimeout(() => {
-      closeImageFullscreenPreview()
-    }, 500);
+    if (props.enableBuiltinPreview) {
+      // 只有还在用 a-image 自带预览的页面（批量下载/网格视图）需要把预览关掉
+      setTimeout(() => {
+        closeImageFullscreenPreview()
+      }, 500)
+    }
+  } else if (
+    previewable.value &&
+    !event.shiftKey && !event.ctrlKey && !event.metaKey &&
+    !(event.target as HTMLElement)?.closest?.('.float-btn-wrap, .close-icon')
+  ) {
+    // json/txt/pdf 等其它文件统一用预览 modal 打开
+    openFilePreviewModal(props.file)
   } else {
     // 正常触发文件点击事件
     emit('fileItemClick', event, props.file, props.idx)
@@ -207,7 +353,8 @@ const handleFileClick = (event: MouseEvent) => {
 }
 
 // 处理视频点击事件
-const handleVideoClick = () => {
+const handleVideoClick = (event: MouseEvent) => {
+  if (event.defaultPrevented) return
   // 如果正在原地播放，先停止播放
   if (isPlayingInline.value) {
     isPlayingInline.value = false
@@ -246,10 +393,11 @@ const handleAudioClick = () => {
 }
 </script>
 <template>
-  <a-dropdown :trigger="['contextmenu']" :visible="!global.longPressOpenContextMenu ? undefined : typeof idx === 'number' && showMenuIdx === idx
+  <a-dropdown :trigger="['contextmenu']" :visible="!global.longPressOpenContextMenu ? undefined : active && typeof idx === 'number' && showMenuIdx === idx
     " @update:visible="(v: boolean) => typeof idx === 'number' && emit('update:showMenuIdx', v ? idx : -1)">
     <li class="file file-item-trigger grid" :class="{
-    clickable: file.type === 'dir',
+    clickable: file.type === 'dir' || previewable,
+    'panel-selected': panelSelected,
     selected
   }" :data-idx="idx" :key="file.name" draggable="true" @dragstart="emit('dragstart', $event, idx)"
       @dragend="emit('dragend', $event, idx)" @dragover="handleDragOver" @drop="handleDrop"
@@ -289,19 +437,23 @@ const handleAudioClick = () => {
             </div>
           </DraggableImage>
         </div>
-        <!-- :key="fullScreenPreviewImageUrl ? undefined : file.fullpath"
-          这么复杂是因为再全屏查看时可能因为直接删除导致fullpath变化，然后整个预览直接退出-->
-        <div :key="file.fullpath" :class="`idx-${idx} item-content`" v-if="isImageFile(file.name)">
+        <!-- 图片容器用 fullpath 做 key：普通列表页的全屏预览已由 FullscreenPreview 托管，
+             不再依赖这里的 key 来维持预览存活 -->
+        <div ref="imageContainerRef" :key="file.fullpath" :class="`idx-${idx} item-content`" v-if="isImageFile(file.name)">
 
           <!-- change indicators -->
           <ChangeIndicator v-if="enableChangeIndicator && genDiffToNext && genDiffToPrevious"
             :gen-diff-to-next="genDiffToNext" :gen-diff-to-previous="genDiffToPrevious" />
           <!-- change indicators END -->
 
-          <a-image :src="imageSrc" :fallback="fallbackImage" :preview="{
-    src: fullScreenPreviewImageUrl,
-    onVisibleChange: (v: boolean, lv: boolean) => emit('previewVisibleChange', v, lv)
-  }" />
+          <a-image :src="lazyImageSrc" :fallback="fallbackImage" :alt="file.name" decoding="async" :preview="
+            enableBuiltinPreview
+              ? {
+                src: fullScreenPreviewImageUrl,
+                onVisibleChange: (v: boolean, lv: boolean) => emit('previewVisibleChange', v, lv)
+              }
+              : false
+          " />
           <div class="tags-container" v-if="customTags && cellWidth > minShowDetailWidth">
             <a-tag v-for="tag in extraTags ?? customTags" :key="tag.id" :color="tagStore.getColor(tag)">
               {{ tag.name }}
@@ -340,6 +492,7 @@ const handleAudioClick = () => {
               {{ tag.name }}
             </a-tag>
           </div>
+          <span class="duration-badge" v-if="videoDuration && !isPlayingInline">{{ formatDuration(videoDuration) }}</span>
         </div>
         <div :class="`idx-${idx} item-content audio`" v-else-if="isAudioFile(file.name)"
           @click="handleAudioClick">
@@ -350,15 +503,20 @@ const handleAudioClick = () => {
             </a-tag>
           </div>
         </div>
-        <div v-else class="preview-icon-wrap">
-          <file-outlined class="icon center" v-if="file.type === 'file'" />
+        <div v-else class="preview-icon-wrap" :class="{ previewable }"
+          :title="previewable ? $t(previewHintKey) : undefined">
+          <component :is="fileTypeIcon" class="icon center" v-if="file.type === 'file'" />
           <div v-else-if="coverFiles?.length && cellWidth > 160" class="dir-cover-container">
-            <img class="dir-cover-item"
+            <img class="dir-cover-item" loading="lazy" decoding="async" fetchpriority="low"
               :src="item.media_type === 'image' ? toImageThumbnailUrl(item) : toVideoCoverUrl(item)"
               v-for="item in coverFiles" :key="item.fullpath">
           </div>
 
           <folder-open-outlined class="icon center" v-else />
+          <span class="preview-hint" v-if="previewable">
+            <eye-outlined />
+            <template v-if="cellWidth > 120">{{ $t(previewHintKey) }}</template>
+          </span>
         </div>
         <div class="profile" v-if="cellWidth > minShowDetailWidth">
           <div class="name line-clamp-1" :title="file.name">
@@ -549,6 +707,52 @@ const handleAudioClick = () => {
     opacity: 1;
   }
 
+  &:hover .preview-hint {
+    opacity: 1;
+  }
+
+  .preview-icon-wrap {
+    position: relative;
+
+    .preview-hint {
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px 8px;
+      border-radius: 100vh;
+      font-size: 0.7em;
+      color: #fff;
+      background: rgba(0, 0, 0, 0.6);
+      white-space: nowrap;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+      z-index: 10;
+    }
+  }
+
+  // 视频时长角标，放封面左下角（右下角会被 tag 占掉）
+  .duration-badge {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: rgba(0, 0, 0, 0.75);
+    color: #fff;
+    font-size: 13px;
+    font-weight: bold;
+    line-height: 1.5;
+    letter-spacing: 0.02em;
+    pointer-events: none;
+    z-index: 6;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  }
+
   .more {
     opacity: 0;
     transition: all 0.3s ease;
@@ -634,6 +838,10 @@ const handleAudioClick = () => {
 
   &.clickable {
     cursor: pointer;
+  }
+
+  &.panel-selected {
+    outline: var(--zp-brand-primary) solid 2px;
   }
 
   &.selected {

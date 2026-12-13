@@ -1,12 +1,9 @@
 <script lang="ts" setup>
 import fileItemCell from '@/components/FileItem.vue'
-import '@zanllp/vue-virtual-scroller/dist/vue-virtual-scroller.css'
-// @ts-ignore
-import { RecycleScroller } from '@zanllp/vue-virtual-scroller'
-import { toImageUrl } from '@/util/file'
+import { RecycleScroller } from '@/components/recycleScroller'
+import FullscreenPreview from '@/page/fileTransfer/FullscreenPreview.vue'
 import { nextTick, watch, reactive } from 'vue'
 import { copy2clipboardI18n } from '@/util'
-import fullScreenContextMenu from '@/page/fileTransfer/fullScreenContextMenu.vue'
 import { LeftCircleOutlined, RightCircleOutlined } from '@/icon'
 import { useImageSearch } from '@/page/TagSearch/hook'
 import { useGlobalStore } from '@/store/useGlobalStore'
@@ -19,6 +16,8 @@ const props = defineProps<{
   paneIdx: number
   id: string
   title: string
+  /** Optional second line under the title (small, muted). */
+  subtitle?: string
   paths: string[]
 }>()
 
@@ -142,7 +141,10 @@ const onTiktokViewClick = () => {
       </AModal>
 
       <div class="action-bar">
-        <div class="title line-clamp-1">🧩 {{ props.title }}</div>
+        <div class="title-block">
+          <div class="title line-clamp-1" :class="{ tight: !!props.subtitle }">🧩 {{ props.title }}</div>
+          <div v-if="props.subtitle" class="subtitle line-clamp-1" :title="props.subtitle">{{ props.subtitle }}</div>
+        </div>
         <div flex-placeholder />
         <a-button @click="onTiktokViewClick" :disabled="!images?.length">{{ $t('tiktokView') }}</a-button>
         <a-button @click="saveLoadedFileAsJson" :disabled="!images?.length">{{ $t('saveLoadedImageAsJson') }}</a-button>
@@ -163,9 +165,10 @@ const onTiktokViewClick = () => {
         <template #after>
           <div style="padding: 16px 0 512px;" />
         </template>
-        <template v-slot="{ item: file, index: idx }">
+        <template v-slot="{ item: file, index: idx, active }">
           <file-item-cell
             :idx="idx"
+            :active="active"
             :file="file"
             :cell-width="cellWidth"
             v-model:show-menu-idx="showMenuIdx"
@@ -173,10 +176,9 @@ const onTiktokViewClick = () => {
             @dragend="onFileDragEnd"
             @file-item-click="onFileItemClick"
             @tiktok-view="(_file, idx) => openTiktokViewWithFiles(images, idx)"
-            :full-screen-preview-image-url="images[previewIdx] ? toImageUrl(images[previewIdx]) : ''"
             :selected="multiSelectedIdxs.includes(idx)"
+            :enable-builtin-preview="false"
             @context-menu-click="onContextMenuClickU"
-            @preview-visible-change="onPreviewVisibleChange"
             :is-selected-mutil-files="multiSelectedIdxs.length > 1"
             :enable-change-indicator="changeIndchecked"
             :seed-change-checked="seedChangeChecked"
@@ -196,12 +198,8 @@ const onTiktokViewClick = () => {
       </div>
     </ASpin>
 
-    <fullScreenContextMenu
-      v-if="previewing && images && images[previewIdx]"
-      :file="images[previewIdx]"
-      :idx="previewIdx"
-      @context-menu-click="onContextMenuClickU"
-    />
+    <FullscreenPreview :files="images" :preview-idx="previewIdx" :previewing="previewing"
+      @visible-change="onPreviewVisibleChange" />
   </div>
 </template>
 
@@ -220,9 +218,25 @@ const onTiktokViewClick = () => {
   padding: 6px 8px;
 }
 
+.title-block {
+  min-width: 0;
+  max-width: 40vw;
+}
+
 .title {
   font-weight: 700;
   max-width: 40vw;
+
+  // with a subtitle both lines still fit the height of the buttons next to them
+  &.tight {
+    line-height: 1.2;
+  }
+}
+
+.subtitle {
+  font-size: 0.75em;
+  line-height: 1.2;
+  opacity: 0.7;
 }
 
 .file-list {
@@ -246,12 +260,6 @@ const onTiktokViewClick = () => {
 }
 
 .preview-switch {
-  position: fixed;
-  bottom: 24px;
-  right: 24px;
-  display: flex;
-  gap: 8px;
-  font-size: 36px;
   user-select: none;
 }
 

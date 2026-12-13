@@ -8,13 +8,14 @@ import {
   typedEventEmitter
 } from 'vue3-ts-util'
 import { type FileNodeInfo } from '@/api/files'
-import { sortFiles } from '../fileSort'
+import { computeSortedFiles } from '../sortedFiles'
 import { last, range } from 'lodash-es'
 import * as Path from '@/util/path'
-import { isImageFile, isVideoFile, isAudioFile } from '@/util/file'
 import { useTagStore } from '@/store/useTagStore'
 import { useBatchDownloadStore } from '@/store/useBatchDownloadStore'
 import { Walker } from '../walker'
+import { applyFolderSortChoice, normalizeFolderKey, resolveFolderSort, resolveFolderSortHint, type FolderSortHint } from '../folderSort'
+import { getVisibleRange } from '@/util/scroller'
 
 export const stackCache = new Map<string, Page[]>()
 
@@ -25,7 +26,8 @@ export const sli = useImgSliStore()
 export const imgTransferBus = new BroadcastChannel('iib-image-transfer-bus')
 export const { eventEmitter: events, useEventListen } = typedEventEmitter<{
   removeFiles (_: { paths: string[]; loc: string }): void
-  addFiles (_: { files: FileNodeInfo[]; loc: string }): void
+  /** reload the views that show this folder */
+  refreshLocation (_: { loc: string }): void
 }>()
 
 
@@ -40,8 +42,13 @@ export * from './useGenInfoDiff'
 
 
 export interface Scroller {
-  $_startIndex: number
-  $_endIndex: number
+  /**
+   * vue-virtual-scroller v3 暴露的「已分配 view」列表（按 nr.index 排序）。
+   * 用于推算当前渲染窗口范围，替代 v2 时代的内部字段 $_startIndex / $_endIndex。
+   */
+  visiblePool?: Array<{ nr: { index: number, used: boolean } }>
+  /** v3 expose 出来的根元素（用于实测内容盒宽度算列数） */
+  el?: HTMLElement
   scrollToItem (idx: number): void
 }
 
@@ -61,6 +68,21 @@ export const { useHookShareState } = createTypedShareStateHook(
     })
     const sortMethod = ref(global.defaultSortingMethod)
     const walker = ref(props.value.mode == 'walk' ? new Walker(props.value.path!, sortMethod.value) : undefined)
+    // Automatic: while remembered sorting is on and the pane shows a folder (not search results), the pane follows the
+    // map for its folder: on a change of folder, of the map (another pane, "Apply to all folders") or of the setting.
+    // Assigns the ref directly, so it is never saved as a user choice.
+    // Not sync: Vue 3.3 triggers in the middle of stack.value.pop() (after deleting the last page, before setting the
+    // length), and the computed reads currLocation, which reads that stack, so it would throw out of back().
+    const folderSortResolved = computed(() => {
+      if (images.value || !currLocation.value || !global.rememberSortPerFolder) return undefined
+      return resolveFolderSort(global.folderSortMethods, currLocation.value, global.defaultSortingMethod)
+    })
+    watch(folderSortResolved, (method) => {
+      if (method !== undefined) sortMethod.value = method
+    }, { immediate: true })
+    // Post flush: the watcher above has set the resolved sorting by then, so the walker is built once with it. With
+    // pre flush the order of the two watchers depends on how the pane is mounted (a pane mounted inside a flush, like
+    // the async stack view, runs this one first) and the walker was built twice, with the old and the resolved sorting.
     watch([() => props.value.mode, () => props.value.path, sortMethod], async ([mode, path, method]) => {
       if (mode === 'walk') {
         walker.value = new Walker(path!, method)
@@ -71,6 +93,23 @@ export const { useHookShareState } = createTypedShareStateHook(
       } else {
         walker.value = undefined
       }
+    }, { flush: 'post' })
+    // User-facing: the select writes here; the choice is saved for the current folder.
+    const userSortMethod = computed({
+      get: () => sortMethod.value,
+      set (method) {
+        sortMethod.value = method
+        const key = normalizeFolderKey(currLocation.value)
+        if (global.rememberSortPerFolder && !images.value && key) {
+          applyFolderSortChoice(global.folderSortMethods, key, method, global.defaultSortingMethod)
+        }
+      }
+    })
+
+    // Toolbar hint: shown only when the pane's method differs from the default and comes from a remembered entry.
+    const folderSortHint = computed<FolderSortHint | null>(() => {
+      if (images.value || !global.rememberSortPerFolder || !currLocation.value) return null
+      return resolveFolderSortHint(global.folderSortMethods, currLocation.value, sortMethod.value, global.defaultSortingMethod)
     })
 
     const deletedFiles = reactive(new Set<string>())
@@ -86,28 +125,13 @@ export const { useHookShareState } = createTypedShareStateHook(
       if (!currPage.value) {
         return []
       }
-      const files = currPage.value?.files ?? []
-      const method = sortMethod.value
-      const filter = (files: FileNodeInfo[]) => {
-        const filterTypes = global.fileTypeFilter
-        // 如果选择了 'all'，显示所有文件
-        if (filterTypes.includes('all')) {
-          return files
-        }
-        // 如果没有选择任何类型，显示所有文件
-        if (filterTypes.length === 0) {
-          return files
-        }
-        // 根据选择的类型过滤
-        return files.filter((file) => {
-          if (file.type === 'dir') return true // 始终显示文件夹
-          if (filterTypes.includes('image') && isImageFile(file.name)) return true
-          if (filterTypes.includes('video') && isVideoFile(file.name)) return true
-          if (filterTypes.includes('audio') && isAudioFile(file.name)) return true
-          return false
-        })
-      }
-      return sortFiles(filter(files), method).filter(v => !deletedFiles.has(v.fullpath))
+      // 过滤/排序逻辑与 useLocation 的「预览是否还能存活」判断共用一份实现
+      return computeSortedFiles(
+        currPage.value.files ?? [],
+        sortMethod.value,
+        global.fileTypeFilter,
+        deletedFiles
+      )
     })
     const multiSelectedIdxs = ref([] as number[])
     const previewIdx = ref(-1)
@@ -139,9 +163,9 @@ export const { useHookShareState } = createTypedShareStateHook(
     const getViewableAreaFiles = () => {
       const s = scroller.value
       if (s) {
-        const startIdx = Math.max(s.$_startIndex - 10, 0)
-        // console.log('area change',  startIdx, s.$_endIndex + 10)
-        return sortedFiles.value.slice(startIdx, s.$_endIndex + 10)
+        const { start, end } = getVisibleRange(s)
+        const startIdx = Math.max(start - 10, 0)
+        return sortedFiles.value.slice(startIdx, end + 10)
       }
       return []
     }
@@ -156,7 +180,8 @@ export const { useHookShareState } = createTypedShareStateHook(
       currLocation,
       currPage,
       stack,
-      sortMethod,
+      sortMethod: userSortMethod,
+      folderSortHint,
       sortedFiles,
       scroller,
       stackViewEl: ref<HTMLDivElement>(),

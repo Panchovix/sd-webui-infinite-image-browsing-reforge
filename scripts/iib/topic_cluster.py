@@ -16,13 +16,43 @@ from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel
 
 from scripts.iib.db.datamodel import DataBase, ImageEmbedding, ImageEmbeddingFail, TopicClusterCache, TopicTitleCache
-from scripts.iib.tool import cwd, accumulate_streaming_response
+from scripts.iib.tool import (
+    cwd,
+    accumulate_streaming_response,
+    json_response_formats,
+    post_chat_with_response_format_fallback,
+)
 from scripts.iib.logger import logger
+from scripts.iib.marengo_embedding import is_marengo_model, marengo_text_embeddings
 
 # Perf deps (required for this feature)
 _np = None
 _hnswlib = None
 _PERF_DEPS_READY = False
+
+# JSON schema to enforce valid topic naming output from LLM (for llama.cpp grammar conversion)
+_TOPIC_NAMING_JSON_SCHEMA = {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "type": "object",
+    "properties": {
+        "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 24
+        },
+        "keywords": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 6,
+            "items": {
+                "type": "string",
+                "minLength": 1
+            }
+        }
+    },
+    "required": ["title", "keywords"],
+    "additionalProperties": False
+}
 
 
 def _ensure_perf_deps() -> None:
@@ -402,9 +432,19 @@ def _call_embeddings_sync(
     model: str,
     base_url: str,
     api_key: str,
+    tl_api_key: Optional[str] = None,
 ) -> List[List[float]]:
     logger.info("[embeddings] === _call_embeddings_sync START ===")
     logger.info("[embeddings] base_url=%s model=%s n_inputs=%s", base_url, model, len(inputs))
+
+    # Opt-in TwelveLabs Marengo backend: selected purely by the embedding model
+    # name (e.g. EMBEDDING_MODEL=marengo3.0). Marengo is not OpenAI-compatible,
+    # so it has its own dedicated key (TWELVELABS_API_KEY) and client; the
+    # OpenAI path below is untouched otherwise.
+    if is_marengo_model(model):
+        return marengo_text_embeddings(
+            inputs=inputs, model=model, api_key=tl_api_key or api_key
+        )
 
     if not api_key:
         logger.error("[embeddings] API Key not configured")
@@ -497,6 +537,7 @@ async def _call_embeddings(
     model: str,
     base_url: str,
     api_key: str,
+    tl_api_key: Optional[str] = None,
 ) -> List[List[float]]:
     """
     IMPORTANT:
@@ -509,6 +550,7 @@ async def _call_embeddings(
         model=model,
         base_url=base_url,
         api_key=api_key,
+        tl_api_key=tl_api_key,
     )
 
 
@@ -617,6 +659,8 @@ def _call_chat_title_sync(
         "max_tokens": 4096,
         "stream": True,  # Enable streaming
     }
+    response_formats = json_response_formats("topic_title", _TOPIC_NAMING_JSON_SCHEMA)
+    payload["response_format"] = response_formats[0]
     # Some OpenAI-compatible providers may use different token limit fields / casing.
     payload["max_output_tokens"] = payload["max_tokens"]
     payload["max_completion_tokens"] = payload["max_tokens"]
@@ -638,7 +682,10 @@ def _call_chat_title_sync(
 
     for attempt in range(1, 6):
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=120)
+            resp = post_chat_with_response_format_fallback(
+                url, payload, response_formats, log_prefix=f"[topic_cluster][{request_id}]",
+                headers=headers, timeout=120,
+            )
         except requests.RequestException as e:
             last_err = f"network_error: {type(e).__name__}: {e}"
             attempt_debug.append({"attempt": attempt, "reason": "network_error", "error": str(e)})
@@ -789,6 +836,7 @@ def mount_topic_cluster_routes(
     openai_api_key: str,
     embedding_model: str,
     ai_model: str,
+    twelvelabs_api_key: str = "",
 ):
     """
     Mount embedding + topic clustering endpoints (MVP: manual, iib_output only).
@@ -856,7 +904,7 @@ def mount_topic_cluster_routes(
             batch_size = max(1, min(int(req.batch_size or 64), 256))
             max_chars = max(256, min(int(req.max_chars or 4000), 8000))
             force = bool(req.force_embed)
-            recursive = bool(req.recursive) if req.recursive is not None else True
+            recursive = req.include_subfolders
             logger.info(f"[_run_cluster_job] recursive={recursive}, req.recursive={req.recursive}")
             for f in folders:
                 logger.info(f"[_run_cluster_job] Building embeddings for folder: {f}, recursive={recursive}")
@@ -886,20 +934,7 @@ def mount_topic_cluster_routes(
             embeddings_count = int(row[0] or 0)
             embeddings_max_updated_at = str(row[1] or "")
 
-            cache_params = {
-                "model": model,
-                "threshold": float(req.threshold or 0.90),
-                "min_cluster_size": int(req.min_cluster_size or 2),
-                "assign_noise_threshold": req.assign_noise_threshold,
-                "title_model": req.title_model,
-                "lang": str(req.lang or ""),
-                "nv": _PROMPT_NORMALIZE_VERSION,
-                "nm": _PROMPT_NORMALIZE_MODE,
-                "recursive": recursive,
-            }
-            h = hashlib.sha1()
-            h.update(json.dumps({"folders": folders, "params": cache_params}, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-            cache_key = h.hexdigest()
+            cache_key, cache_params = _cluster_cache_key_and_params(req, folders, model)
             cached = TopicClusterCache.get(conn, cache_key)
             if (
                 cached
@@ -976,13 +1011,18 @@ def mount_topic_cluster_routes(
         logger.info("[build_embeddings] folder=%s model=%s force=%s batch_size=%s max_chars=%s recursive=%s",
                     folder, model, force, batch_size, max_chars, recursive)
 
-        if not openai_api_key:
-            logger.error("[build_embeddings] OpenAI API Key not configured")
-            raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
+        if is_marengo_model(model):
+            if not twelvelabs_api_key:
+                logger.error("[build_embeddings] TwelveLabs API Key not configured")
+                raise HTTPException(status_code=500, detail="TwelveLabs API Key not configured")
+        else:
+            if not openai_api_key:
+                logger.error("[build_embeddings] OpenAI API Key not configured")
+                raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
 
-        if not openai_base_url:
-            logger.error("[build_embeddings] OpenAI Base URL not configured")
-            raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
+            if not openai_base_url:
+                logger.error("[build_embeddings] OpenAI Base URL not configured")
+                raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
 
         logger.info("[build_embeddings] Configuration check passed")
         logger.info("[build_embeddings] API URL: %s", openai_base_url)
@@ -1107,6 +1147,7 @@ def mount_topic_cluster_routes(
                     model=model,
                     base_url=openai_base_url,
                     api_key=openai_api_key,
+                    tl_api_key=twelvelabs_api_key,
                 )
                 logger.info("[build_embeddings] Embedding API success for batch %d/%d",
                           bi+1, len(batches))
@@ -1153,6 +1194,22 @@ def mount_topic_cluster_routes(
             if len(vectors) != len(batch):
                 raise HTTPException(status_code=500, detail="Embeddings count mismatch")
             for item, vec in zip(batch, vectors):
+                if vec is None:
+                    # Marengo content filter: single prompt was rejected but the
+                    # rest of the batch is fine. Record as a per-item failure.
+                    try:
+                        ImageEmbeddingFail.upsert(
+                            conn,
+                            image_id=int(item["id"]),
+                            model=str(model),
+                            text_hash=str(item.get("text_hash") or ""),
+                            error="Marengo returned empty embedding (token limit exceeded or content filtered)",
+                        )
+                    except Exception:
+                        pass
+                    failed += 1
+                    embedded_done += 1
+                    continue
                 ImageEmbedding.upsert(
                     conn=conn,
                     image_id=item["id"],
@@ -1213,12 +1270,16 @@ def mount_topic_cluster_routes(
     async def build_iib_output_embeddings(req: BuildIibOutputEmbeddingReq):
         # TopicSearch feature requires perf deps; fail at API layer, not at server start.
         _ensure_perf_deps()
-        if not openai_api_key:
-            raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
-        if not openai_base_url:
-            raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
         folder = req.folder or os.path.join(cwd, "iib_output")
         model = req.model or embedding_model
+        if is_marengo_model(model):
+            if not twelvelabs_api_key:
+                raise HTTPException(status_code=500, detail="TwelveLabs API Key not configured")
+        else:
+            if not openai_api_key:
+                raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
+            if not openai_base_url:
+                raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
         batch_size = max(1, min(int(req.batch_size or 64), 256))
         max_chars = max(256, min(int(req.max_chars or 4000), 8000))
         force = bool(req.force)
@@ -1256,6 +1317,27 @@ def mount_topic_cluster_routes(
         recursive: Optional[bool] = True
         # Existing folder names in dest directory (for file organize: AI will prefer reusing these)
         existing_folder_names: Optional[List[str]] = None
+
+        @property
+        def include_subfolders(self) -> bool:
+            return self.recursive is not False
+
+    def _cluster_cache_key_and_params(
+        req: ClusterIibOutputReq, folders: List[str], model: str
+    ) -> Tuple[str, Dict]:
+        params = {
+            "model": model,
+            "threshold": float(req.threshold or 0.90),
+            "min_cluster_size": int(req.min_cluster_size or 2),
+            "assign_noise_threshold": req.assign_noise_threshold,
+            "title_model": req.title_model,
+            "lang": str(req.lang or ""),
+            "nv": _PROMPT_NORMALIZE_VERSION,
+            "nm": _PROMPT_NORMALIZE_MODE,
+            "recursive": req.include_subfolders,
+        }
+        payload = json.dumps({"folders": folders, "params": params}, ensure_ascii=False, sort_keys=True)
+        return hashlib.sha1(payload.encode("utf-8")).hexdigest(), params
 
     def _scope_cache_stale_by_folders(conn: Connection, folders: List[str]) -> Dict:
         """
@@ -1340,19 +1422,7 @@ def mount_topic_cluster_routes(
         model = req.model or embedding_model
         conn = DataBase.get_conn()
 
-        cache_params = {
-            "model": str(model),
-            "threshold": float(req.threshold or 0.90),
-            "min_cluster_size": int(req.min_cluster_size or 2),
-            "assign_noise_threshold": req.assign_noise_threshold,
-            "title_model": req.title_model,
-            "lang": str(req.lang or ""),
-            "nv": _PROMPT_NORMALIZE_VERSION,
-            "nm": _PROMPT_NORMALIZE_MODE,
-        }
-        h = hashlib.sha1()
-        h.update(json.dumps({"folders": folders, "params": cache_params}, ensure_ascii=False, sort_keys=True).encode("utf-8"))
-        cache_key = h.hexdigest()
+        cache_key, _ = _cluster_cache_key_and_params(req, folders, model)
 
         cached = TopicClusterCache.get(conn, cache_key)
         folder_state = _scope_cache_stale_by_folders(conn, folders)
@@ -1455,7 +1525,7 @@ def mount_topic_cluster_routes(
 
         logger.info("[cluster_after] use_title_cache=%s force_title=%s", use_title_cache, force_title)
 
-        recursive = bool(req.recursive) if req.recursive is not None else False
+        recursive = req.include_subfolders
         logger.info("[cluster_after] recursive=%s", recursive)
 
         # Extract existing folder names for AI to consider reusing
@@ -1805,10 +1875,14 @@ def mount_topic_cluster_routes(
     async def search_iib_output_by_prompt(req: PromptSearchReq):
         # TopicSearch feature requires perf deps; fail at API layer, not at server start.
         _ensure_perf_deps()
-        if not openai_api_key:
-            raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
-        if not openai_base_url:
-            raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
+        if is_marengo_model(req.model or embedding_model):
+            if not twelvelabs_api_key:
+                raise HTTPException(status_code=500, detail="TwelveLabs API Key not configured")
+        else:
+            if not openai_api_key:
+                raise HTTPException(status_code=500, detail="OpenAI API Key not configured")
+            if not openai_base_url:
+                raise HTTPException(status_code=500, detail="OpenAI Base URL not configured")
 
         q = (req.query or "").strip()
         if not q:
@@ -1851,7 +1925,7 @@ def mount_topic_cluster_routes(
             if q_text2:
                 q_text = q_text2
         q_text = _truncate_for_embedding_tokens(q_text, _EMBEDDING_MAX_TOKENS_SOFT)
-        vecs = await _call_embeddings(inputs=[q_text], model=model, base_url=openai_base_url, api_key=openai_api_key)
+        vecs = await _call_embeddings(inputs=[q_text], model=model, base_url=openai_base_url, api_key=openai_api_key, tl_api_key=twelvelabs_api_key)
         if not vecs or not isinstance(vecs[0], list) or not vecs[0]:
             raise HTTPException(status_code=502, detail="Embedding API returned empty vector")
         qv = array("f", [float(x) for x in vecs[0]])
@@ -1878,7 +1952,8 @@ def mount_topic_cluster_routes(
         # TopK by cosine similarity (brute force; MVP only)
         import heapq
 
-        heap: List[Tuple[float, Dict]] = []
+        heap: List[Tuple[float, int, Dict]] = []
+        heap_idx = 0
         total = 0
         for image_id, path, exif, vec_blob in rows:
             if not isinstance(path, str) or not os.path.exists(path):
@@ -1903,13 +1978,15 @@ def mount_topic_cluster_routes(
                 "sample_prompt": _clean_for_title(_extract_prompt_text(exif, max_chars=max_chars))[:200],
             }
             if len(heap) < top_k:
-                heapq.heappush(heap, (score, item))
+                heapq.heappush(heap, (score, heap_idx, item))
+                heap_idx += 1
             else:
                 if score > heap[0][0]:
-                    heapq.heapreplace(heap, (score, item))
+                    heapq.heapreplace(heap, (score, heap_idx, item))
+                    heap_idx += 1
 
         heap.sort(key=lambda x: x[0], reverse=True)
-        results = [x[1] for x in heap]
+        results = [x[2] for x in heap]
         return {
             "query": q,
             "folder": folder,

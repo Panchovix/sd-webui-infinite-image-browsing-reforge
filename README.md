@@ -1,11 +1,9 @@
-> **Fork support notice:** This fork is maintained exclusively for Forge Neo. It may work with other Stable Diffusion WebUI or Forge versions, but compatibility is not guaranteed.
+> This fork of [Infinite Image Browsing](https://github.com/zanllp/infinite-image-browsing) targets [reForge](https://github.com/Panchovix/stable-diffusion-webui-reForge) on Gradio 6. It retains the embedded browser and comparison tools from [abzaloff's Forge Neo port](https://github.com/abzaloff/infinite-image-browsing).
 
-> 🌍 i18n Advisory: Some translations may be incomplete or inaccurate. Pull requests are welcome for improvements!
-
-> 🌐 Try our application online at: http://39.105.110.128:0721. This is my idle 2c2g3m cloud server without CDN.
+> ✨ **New from the same author**: [SpindleStudio](https://github.com/zanllp/SpindleStudio) — a Threads-style parallel image generation studio. Its images carry SD WebUI–compatible metadata and are indexed by IIB out of the box.
 
 [中文文档](./README-zh.md)
-[Change log](https://github.com/zanllp/sd-webui-infinite-image-browsing/wiki/Change-log)
+[Change log](./CHANGELOG.md)
 [Installation / Running](#installation--running)
 
 
@@ -16,7 +14,7 @@
 | ---------------------- | ---------------- |  ----------- |
 | Stable Diffusion web UI| Supported        |  Built-in    |
 | Stable Diffusion web UI (Stealth)| Supported  ([default: disabled](https://github.com/zanllp/sd-webui-infinite-image-browsing/blob/main/.env.example#L49))      |  Built-in    |
-| ComfyUI                | Partially supported |  Built-in    |
+| ComfyUI                | Supported        |  Built-in    |
 | Fooocus                | Supported        |  Built-in    |
 | NovelAI                | Supported    |  Built-in    |
 | StableSwarmUI          | Supported    |  Built-in    |
@@ -26,8 +24,8 @@
 If you would like to support more software, please refer to: [parsers](https://github.com/zanllp/sd-webui-infinite-image-browsing/tree/main/scripts/iib/parsers) or [pixiv_iib_plugin](https://github.com/zanllp/pixiv_iib_plugin)
 
 ## Key Features
-### Forge Neo UI Improvements
-- Forge Neo color alignment: the darker and lighter UI surfaces now follow Forge's `#0B0F19` and `#101420` palette.
+### Embedded WebUI
+- The dark theme uses `#0B0F19` and `#101420` to match reForge.
 - Mouse-focused zoom in single-image fullscreen preview, so wheel zoom follows the cursor instead of always zooming from the center.
 - Improved comparison fullscreen mode with synced image zoom and pan, a thin draggable splitter with a wider hit area, and click-outside fullscreen exit.
 
@@ -37,6 +35,7 @@ If you would like to support more software, please refer to: [parsers](https://g
 - You can also control the width of the grid images, allowing them to be displayed in widths ranging from 64px to 1024px.
 - Supports pre-generating thumbnails and video covers to improve performance using `--generate_video_cover` and `--generate_image_cache`.
 - Supports specifying the cache directory through the `IIB_CACHE_DIR` environment variable.
+- The number of threads that compute image hashes for the [Duplicate Images](#duplicate-images) view can be set with the `IIB_IMAGE_HASH_THREADS` environment variable (default 3, between 1 and 8).
 
 ### 🔍 Image Search & Favorite
 - The prompt, model, Lora, and other information will be converted into tags and sorted by frequency of use for precise searching.
@@ -49,7 +48,7 @@ If you would like to support more software, please refer to: [parsers](https://g
 - Auto-tagging with custom rules.
 
 ### 🖼️ View Images/Videos & `Send To`
-- Supports viewing image generation information. Also supported in full-screen preview mode.
+- View generation details in full-screen preview or [pin the info panel to your workspace](#workspace-info-panel) to see them while browsing.
 - EXIF/metadata is integrated in full-screen preview with nested JSON navigation and highlighting.
 - Supports sending images to other tabs and third-party extensions such as ControlNet , openOutpaint.
 - Support full-screen preview and enable custom shortcut key operations while in full-screen preview mode.
@@ -63,6 +62,12 @@ If you would like to support more software, please refer to: [parsers](https://g
 - Supports multiple popular AI software.
 - **NEW**: [Use with AI agents](docs/ai-agents.md) (Claude Code, Cursor, OpenClaw, etc.)
 
+
+### 📊 Trend & Statistics
+- GitHub-style contribution heatmap showing daily image generation activity.
+- Monthly trend bar chart, top models, and top source distribution.
+- Total image count and disk usage at a glance.
+- Click the 📊 icon on the startup page or find "Trend" under Launch.
 
 ### 🎵 TikTok-Style View
 - TikTok-style vertical browsing for images and videos.
@@ -82,6 +87,7 @@ If you would like to support more software, please refer to: [parsers](https://g
   - Supported multi-select operations include: delete, move, copy, pack download, add tags, remove tags, move to another folder, copy to another folder, drag and drop.
   - You can keep the multi-select state by clicking the "Keep Multi-Select" button in the lower right corner, allowing you to perform multiple operations on the selected file collection conveniently.
 - Drag-and-drop into folders and safer move/copy (continue on error).
+- Remembers the sorting method per folder, subfolders inherit it, see [Sorting per folder](#sorting-per-folder).
 
 ### 🆚 image comparison (similar to Imgsli)
 - Provides a side-by-side comparison of two images.
@@ -89,6 +95,30 @@ If you would like to support more software, please refer to: [parsers](https://g
 
 ### 🧠 Topic/Tag Analysis
 - Tag relationship graph visualization for topic clusters.
+
+### 🧬 Duplicate Images
+Find duplicate and near-duplicate images by their content, independent of file names and metadata.
+
+- **Near duplicates**: images that look almost the same (re-encoded, resized, slightly edited); a threshold sets how similar they must be
+- **Pixel duplicates**: images with identical pixels, even if the file name, the encoding, or the metadata differ
+- **Folder-style tiles**: each group is a tile with a thumbnail mosaic; a click opens the group in the grid, where you select, tag, and delete as usual
+- **Incremental background job**: image hashes are computed and compared only for new and changed images, with progress and a cancel button; the view starts the job when you open it
+
+> **Requirements**: Python dependencies `numpy` and `Pillow`
+>
+> 📸 See [Duplicate Images Preview](#duplicate-images) below for a screenshot and details.
+
+### 🎲 Image Variants
+Find images generated from the same prompt, grouped from their metadata.
+
+- **Seed variants**: same prompt, different seeds (batch runs, re-rolls, the same prompt on another day)
+- **Parameter variants**: same prompt and seed, different model, sampler, steps, CFG or other settings (model and sampler tests, X/Y/Z plots, runs with and without hires fix)
+- **Tiles like Duplicate Images**: each group shows its number of images, of seeds or parameter sets, and the prompt; a click opens it in the grid
+- **Filters**: minimum number of seeds, folders, and only groups that span several folders
+
+> **Requirements**: Python dependency `numpy`
+>
+> 📸 See [Image Variants Preview](#image-variants) below for screenshots and details.
 
 ### 🗂️ Smart Organize
 AI-powered automatic file organization
@@ -148,8 +178,26 @@ If you need a Dockerfile, you can refer to this link.  https://github.com/zanllp
 ## As a desktop application (without SD-webui and Python):
 The executable version also supports ComfyUI/Fooocus/NovelAI.
 
-Download and install the program from the `releases` section on the right-hand side of the repository page.
+Download and install the program from the [`releases`](https://github.com/zanllp/infinite-image-browsing/releases) section on the right-hand side of the repository page.
 If the antivirus detects a virus, it can be ignored as a false positive. There are two versions of the compiled version for Windows, with the pyinstaller version having a lower false positive rate.
+
+With an updater-enabled Windows or macOS build, choose **Update now** in the app to install the next release and restart. Older builds need one last manual install.
+
+### macOS (unsigned preview)
+
+Choose the `aarch64-unsigned.dmg` download for Apple Silicon (M-series), or `x64-unsigned.dmg` for Intel. macOS 14 or later is required. Drag **Infinite Image Browsing** into Applications before opening it; do not run it directly from the disk image.
+
+These builds have no Apple Developer ID signature and are not notarized. If macOS blocks the app, review [Apple's instructions for opening an unnotarized app](https://support.apple.com/en-us/102445). Only allow it if you trust the download from this repository. Do not disable Gatekeeper system-wide. An ad-hoc signature protects the integrity of bundled code, but does not make Apple trust the app.
+
+If the trusted official download still will not start, the following command removes the download quarantine flag from **this app only**, including its bundled backend:
+
+```sh
+xattr -dr com.apple.quarantine "/Applications/Infinite Image Browsing.app"
+```
+
+This is an explicit per-app exception, not Apple verification. Do not run it on your Downloads folder or an entire disk. Both macOS architectures have been tested with this exception; the original quarantined downloads are still blocked by Gatekeeper.
+
+The app starts a bundled Python backend. If the window opens but the backend does not start, allowing the main app alone may not have resolved the problem. Check `iib_api_server.log` in `~/Library/Application Support/com.zanllp.iib/` and include the relevant error when reporting an issue. The database, backups, `.env`, and optional `app.conf.json` also live in this directory, not inside the app bundle. Access to protected folders is controlled separately in **System Settings > Privacy & Security > Files and Folders**.
 
 If you need to compile it yourself, please refer to https://github.com/zanllp/sd-webui-infinite-image-browsing/blob/main/.github/workflows/tauri_app_build.yml.
 
@@ -172,6 +220,16 @@ During the first use, you need to click and wait for the index generation. For m
 Image search supports translation, see https://github.com/zanllp/sd-webui-infinite-image-browsing/issues/39 for more detail. Feel free to share files for other languages to facilitate everyone's use.
 <img width="1109" alt="image" src="https://github.com/zanllp/sd-webui-infinite-image-browsing/assets/25872019/62d1ffe3-2d1f-4449-803a-970273753855">
 <img width="620" alt="image" src="https://user-images.githubusercontent.com/25872019/234639759-2d270fe5-b24b-4542-b75a-a025ba78ec89.png">
+
+## Workspace info panel
+
+Open an image in full-screen preview and click the pin at the top of the info panel (**Pin to workspace**). The panel stays on the right when you close the preview. All tabs and split panes share it. TikTok-style view temporarily hides it.
+
+- **Click** an image or video to see its details. **Double-click** to preview it. Click the pin again to restore the default single-click preview.
+- Drag the handle on the left edge of the panel to resize it.
+- Click the gear and expand [**Action Buttons**](docs/imgs/workspace-panel-actions.jpg) in **Panel Settings** to choose which buttons to show. Switching off the whole group keeps your choices.
+
+<img width="800" alt="The pinned info panel shows the prompt and parameters for the selected image" src="docs/imgs/workspace-info-panel.jpg" />
 
 ## Full Screen Preview (Side-by-Side Layout)
 ![11](https://github.com/zanllp/sd-webui-infinite-image-browsing/assets/25872019/ee941bfc-0c1b-4777-91df-115435cc8542)
@@ -212,6 +270,36 @@ https://user-images.githubusercontent.com/25872019/230768207-daab786b-d4ab-489f-
 
 <img width="768" alt="image" src="https://user-images.githubusercontent.com/25872019/230064879-c95866ac-999d-4d4b-87ea-3e38c8479415.png">
 
+## Sorting per folder
+
+The sorting method you pick for a folder (pane settings → *Sorting method*) is remembered for that folder. The next time you open the folder, in any tab or pane and after a reload, it is shown in that order again.
+
+A choice applies to the folder and everything below it, until a subfolder has a choice of its own. Folders without a choice anywhere above them use the *Default Sorting Method* from the global settings.
+
+Example: your output folder holds one folder per day, and a few of them hold numbered series.
+
+```
+outputs/                  name descending   (chosen once: newest day first)
+├── 2024-05-01/           name descending   (inherited)
+│   └── storyboard/       name ascending    (chosen: shot 01, 02, 03 …)
+└── 2024-05-02/           name descending   (inherited, also for every new day folder)
+```
+
+Choosing a sorting method in the top-level overview of all folders makes it apply to every folder that has no choice of its own. On Windows the overview is not above the drives: choose per drive, in the top folder of each drive (e.g. `C:\`).
+
+Open panes follow at once: panes that show the same folder (or a folder below it that inherits) share its sorting, and a change of the *Default Sorting Method* reaches the folders that have no choice.
+
+To take back a choice, pick the method the folder would inherit anyway. That removes the folder's own choice instead of saving it, so the folder inherits again, including later changes above it. For the same reason, picking the *Default Sorting Method* in a folder with no choice above it saves nothing.
+
+When a folder's sorting differs from the *Default Sorting Method*, a small icon behind *More* in the toolbar shows it. Its tooltip says whether the choice is set on this folder or inherited, and from which folder.
+
+In the global settings, under *Other*:
+
+- **Apply to all folders** (below *Default Sorting Method*) forgets all remembered choices, so every folder uses the default sorting method again. Open panes switch at once. The button is disabled while nothing is remembered.
+- **Remember sorting per folder** turns the feature off and on. While it is off, IIB behaves as before: a new pane starts with the default sorting method and keeps the one you pick while you move between folders, and nothing is remembered. The choices made so far are kept and apply again once it is turned back on.
+
+The choices are saved with the other settings, on the server where IIB runs, so they are the same in every browser.
+
 ## Smart Organize
 
 AI-powered automatic file organization - groups similar images and creates meaningful folders.
@@ -225,6 +313,76 @@ AI-powered automatic file organization - groups similar images and creates meani
 <img width="800" alt="Smart Organize Preview List" src="docs/imgs/smart-organize-preview-list.png" />
 
 https://github.com/user-attachments/assets/c1279556-d255-4e71-b230-48523a4859bf
+
+## Duplicate Images
+
+<img width="800" alt="Duplicate Images" src="docs/imgs/duplicate-images.png" />
+
+Groups of **near duplicates** and **pixel duplicates**, computed from the image content. Open it from the startup page (**Duplicate Images**).
+
+### How to Use
+
+1. Open **“Duplicate Images”** from the startup page. If images have not been hashed yet, the view starts a background job and shows its progress (**Cancel** stops it, finished work is kept).
+2. The view opens on **Near duplicates**; switch to **Pixel duplicates** for identical pixels. For near duplicates, the **Threshold** (0–12, default 8) sets how similar images must be: `0` means "looks identical", higher values also group merely similar images, and from about 10 on similar images start to chain into large groups.
+3. Each tile shows a group with its number of images (and, for near duplicates, the largest distance between two members). Click it to open the group in the grid: images are ordered by similarity, the most typical one first. Select, tag, or delete there as usual.
+4. **Refresh** reloads the groups; **Compute missing** hashes the images that are not hashed yet and compares the new ones.
+
+> The job starts by itself when at most 20000 images are missing; above that, click **Compute missing**. In read-only mode (`IIB_ACCESS_CONTROL_PERMISSION=read-only`) nothing is computed, the view only shows what has been computed before.
+
+### How it Works
+
+- **Pixel hash**: SHA-256 over the decoded pixels (first frame, alpha on white, 16 bit scaled to 8 bit). The EXIF orientation is ignored, so the same pixels with a different orientation tag count as pixel duplicates.
+- **Perceptual hash**: 64-bit pHash (DCT of a 32×32 grayscale version). Near duplicates are the connected components of images whose Hamming distance is at most the threshold, and a group needs at least two different pixel hashes. Plain single-color images are excluded from near groups.
+- **Ordering**: a 32×32 grayscale thumbnail is stored per image; inside a group, images are sorted by their correlation to the most typical one.
+- **Storage**: table `image_hash` (about 1.1 KB per image) and table `image_hash_pair`, which holds the pairs of images that are at most 12 bits apart. Pairs are stored and only new or changed images are compared with the others, so opening the view reads the stored pairs and compares nothing. A hash is recomputed when the file size or modification time of the image changes or when the version of the procedure changes. Images that cannot be decoded are remembered as failed; images that could not be read (missing file, permissions) are retried in the next job.
+- **Cost**: for about 5000 images the first run takes roughly 35 s with 3 threads; later runs only process new and changed images. Comparing all images once takes roughly 40 s for 140000 images; later, comparing a few new images takes less than a second. Reading the groups of such a library takes well under a second, and changing the threshold is a filter over the stored pairs.
+
+### Configuration
+
+- **`IIB_IMAGE_HASH_THREADS`**: threads of the hash job, default `3`, between `1` and `8`
+
+### API Endpoints
+
+All routes are below `/infinite_image_browsing/db/`.
+
+- **State**: `GET image_groups_state` returns `total`, `hashed`, `failed`, `pending`, `skipped`, `unpaired` (hashed images not compared yet), `version` and the running `job`
+- **Start / cancel the job**: `POST image_groups_job_start` (returns `job_id`, joins a running job) and `POST image_groups_job_cancel`; both need write permission
+- **Job status**: `GET image_groups_job_status?job_id=...` (`queued`, `running`, `done`, `cancelled`, `error`, with `phase` (`hashing` or `pairing`), `done`, `total`, `pair_done`, `pair_total`, `skipped`)
+- **Groups**: `POST image_groups` with `kind` (`near`, the default, or `pixel`), `threshold`, `min_size`, `offset`, and `limit` (at most 1000); each group has `id`, `size`, `max_distance`, the first four file infos in `images`, and all paths in `paths`. Continue with `next_offset` while `has_more` is true.
+
+## Image Variants
+
+<img width="800" alt="Image Variants: seed variants" src="docs/imgs/image-variants-seed.png" />
+
+<img width="800" alt="Image Variants: parameter variants" src="docs/imgs/image-variants-params.png" />
+
+Groups of **seed variants** and **parameter variants**, read from the generation metadata. Open it from the startup page (**Image Variants**).
+
+### How to Use
+
+1. Open **“Image Variants”** from the startup page. No background job is needed: the groups come from the metadata the index already holds.
+2. Switch between **Seed variants** and **Parameter variants**. For seed variants, **Min. seeds** (default 3) sets how many different seeds a group needs.
+3. Limit the groups to **folders** (pick a library folder or type a path), or show **only groups across several folders** to hide the seeds of a single batch.
+4. Each tile shows the number of images, the number of seeds or parameter sets, and the prompt. Click it to open the group in the grid. Images are ordered by similarity where the image hashes of [Duplicate Images](#duplicate-images) exist, otherwise by date.
+
+### How it Works
+
+- **Prompt**: the positive prompt as raw text without `<lora:…>` tags, the negative prompt, and the LoRAs (name and weight, sorted). Images without a positive prompt or without a parameter line take no part; the view counts them. Images without a seed take no part either (a ComfyUI image has one only if it could be read from the graph).
+- **Seed variants**: images with the same prompt and at least the minimum number of different seeds.
+- **Parameter variants**: images with the same prompt, seed and size and more than one set of generation parameters: every field of the parameter line except seed, size and source, for example model, sampler, steps, CFG, clip skip, hires fix or ADetailer.
+- **Cost**: the groups are computed once per data state and cached. For 100000 images, reading and grouping takes about one second; a cached request about 0.2 s.
+
+### API Endpoints
+
+All routes are below `/infinite_image_browsing/db/`.
+
+- **Groups**: `POST image_variants` with `kind` (`seed` or `params`), `min_seeds` (2–100, default 3, seed variants only), `folder_paths`, `multi_folder`, `offset`, and `limit` (at most 1000); each group has `id`, `size`, `variant_count` (seeds or parameter sets), a shortened `prompt`, the first four file infos in `images`, and all paths in `paths`. `no_prompt` counts the images without a positive prompt or parameter line. Continue with `next_offset` while `has_more` is true.
+
+## ComfyUI Graph Walk
+
+ComfyUI images are parsed by following the workflow graph stored in the image, from the node that saved the picture back to the sampler that made it and on to the nodes that supplied each value. Prompts, model, LoRAs, seed, steps, CFG scale, sampler, scheduler, clip skip and image size are read where they come from. A value that cannot be resolved stays empty instead of being guessed; this includes the prompt behind a text node the parser does not know. Images without a sampler it knows, and images it fails on, are parsed by the code that was used before. Nodes of your own can be added with a JSON rules file named by `IIB_COMFYUI_PARSER_RULES`. Images that are already indexed keep the metadata they were indexed with.
+
+See [ComfyUI Graph Walk](docs/comfyui-graph-walk.md) for how the walk works, what it leaves empty, and how to add nodes and debug a graph.
 
 ## Natural Language Categorization & Search (Experimental)
 
@@ -297,10 +455,42 @@ All calls use an **OpenAI-compatible** provider:
 
 - **`OPENAI_BASE_URL`**: e.g. `https://your-host/v1`
 - **`OPENAI_API_KEY`**: your API key
-- **`EMBEDDING_MODEL`**: embeddings model used for clustering
+- **`EMBEDDING_MODEL`**: embeddings model used for clustering and semantic search
 - **`AI_MODEL`**: default chat model (fallback)
 - **`TOPIC_TITLE_MODEL`**: chat model used for cluster titles (falls back to `AI_MODEL`)
 - **`IIB_PROMPT_NORMALIZE`**: `1/0` enable prompt normalization
 - **`IIB_PROMPT_NORMALIZE_MODE`**: `balanced` (recommended) / `theme_only`
 
+##### Optional: TwelveLabs Marengo embedding backend
+
+Embeddings normally go to an OpenAI-compatible `/embeddings` endpoint. As an opt-in
+alternative you can embed prompt text with [TwelveLabs](https://twelvelabs.io) Marengo,
+which embeds text/image/audio/video into one shared latent space:
+
+- Set **`EMBEDDING_MODEL=marengo3.0`**.
+- Set **`TWELVELABS_API_KEY`** to your TwelveLabs key (falls back to `OPENAI_API_KEY` if
+  unset, for backward compatibility). `OPENAI_BASE_URL` is ignored for embeddings, and the
+  OpenAI-compatible chat path used for cluster titles is unaffected.
+- Install the optional dependency: `pip install 'twelvelabs>=1.2.8'`.
+
+This is fully opt-in and non-breaking — the default OpenAI-compatible path is unchanged
+unless you select a Marengo model. You can grab a free API key (generous free tier) at
+<https://twelvelabs.io>.
+
 > Note: There is **no mock fallback** for AI calls. If the provider/model fails or returns invalid output, the API will return an error directly.
+
+## Testing
+
+The unit tests need no SD-webui, no GPU and no network:
+
+```bash
+python -m pytest tests/unit
+```
+
+Run them from the repository root, otherwise `scripts.iib` cannot be imported.
+`tests/unit/test_api_file_write.py` calls every endpoint that changes files
+(`rename`, `delete_files`, `copy_files`, `move_files`, `update_exif`,
+`flatten_folder`, `extra_paths`, `organize_files_start`, `import_user_data`)
+through the real FastAPI app, including which paths they are allowed to touch
+when access control is on. Everything happens inside temporary directories, so
+your library and database are not touched.

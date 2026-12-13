@@ -1,5 +1,18 @@
 <script setup lang="ts">
-import { DownOutlined, LeftCircleOutlined, RightCircleOutlined, ArrowLeftOutlined } from '@/icon'
+import {
+  DownOutlined,
+  LeftCircleOutlined,
+  RightCircleOutlined,
+  ArrowLeftOutlined,
+  ArrowUpOutlined,
+  ArrowDownOutlined,
+  SortAscendingOutlined,
+  SortDescendingOutlined,
+  ClockCircleOutlined,
+  CalendarOutlined,
+  DatabaseOutlined,
+  SwapOutlined
+} from '@/icon'
 import { useGlobalStore } from '@/store/useGlobalStore'
 import { useTiktokStore } from '@/store/useTiktokStore'
 import {
@@ -13,30 +26,28 @@ import {
   stackCache,
   useKeepMultiSelect,
   Props,
-  useGenInfoDiff
+  useGenInfoDiff,
+  tagStore
 } from './hook'
 import { SearchSelect } from 'vue3-ts-util'
-import { toImageUrl } from '@/util/file'
 import { openTiktokViewWithFiles } from '@/util/tiktokHelper'
-
 import 'multi-nprogress/nprogress.css'
-// @ts-ignore
-import { RecycleScroller } from '@zanllp/vue-virtual-scroller'
-import '@zanllp/vue-virtual-scroller/dist/vue-virtual-scroller.css'
+import { RecycleScroller } from '@/components/recycleScroller'
 import FileItem from '@/components/FileItem.vue'
-import fullScreenContextMenu from './fullScreenContextMenu.vue'
+import GridCellLevelSlider from '@/components/gridCellLevelSlider.vue'
+import { useInfoPanelSource } from '@/store/useInfoPanelStore'
 import BaseFileListInfo from '@/components/BaseFileListInfo.vue'
-import { copy2clipboardI18n } from '@/util'
+import { copy2clipboardI18n, globalEvents } from '@/util'
 import { openFolder, flattenFolder } from '@/api'
-import { sortMethods } from './fileSort'
+import { SortMethod, sortMethods, sortMethodMap } from './fileSort'
 import { isTauri } from '@/util/env'
 import MultiSelectKeep from '@/components/MultiSelectKeep.vue'
 import { openSmartOrganizeConfig } from '@/util/smartOrganize'
 import { Modal, message } from 'ant-design-vue'
 import { t } from '@/i18n'
-import { h, ref, watch, onMounted, nextTick } from 'vue'
-import { openImageFullscreenPreview } from '@/util/imagePreviewOperation'
+import { h, ref, computed, watch, onMounted, nextTick } from 'vue'
 import { normalize } from '@/util/path'
+import FullscreenPreview from './FullscreenPreview.vue'
 
 const global = useGlobalStore()
 const props = defineProps<{
@@ -74,20 +85,54 @@ const {
   moreActionsDropdownShow,
   sortedFiles,
   sortMethod,
+  folderSortHint,
   itemSize,
   loadNextDir,
   loadNextDirLoading,
   canLoadNext,
   onScroll,
   cellWidth,
+  cellTarget,
   dirCoverCache
 } = useFilesDisplay()
 const { onDrop, onFileDragStart, onFileDragEnd, onFileDropToFolder } = useFileTransfer()
 const { onFileItemClick, onContextMenuClick, showGenInfo, imageGenInfo, q } = useFileItemActions({ openNext })
 const { previewIdx, onPreviewVisibleChange, previewing, previewImgMove, canPreview, scrollToFileId,scrollToIndex } = usePreview()
+useInfoPanelSource(sortedFiles, previewIdx, previewing, onContextMenuClick)
 const tiktokStore = useTiktokStore()
 const { showMenuIdx } = useMobileOptimization()
 const { onClearAllSelected, onReverseSelect, onSelectAll } = useKeepMultiSelect()
+const folderSortTip = computed(() => {
+  const hint = folderSortHint.value
+  if (!hint) return ''
+  const method = sortMethodMap()[hint.method]
+  if (hint.own) return t('folderSortOwnTip', { method })
+  return t('folderSortInheritedTip', { method, folder: hint.from === '/' ? t('root') : hint.from })
+})
+const folderSortIcon = computed(() => {
+  const method = folderSortHint.value?.method
+  if (!method) return null
+  switch (method) {
+    case SortMethod.NAME_ASC:
+      return { icon: SortAscendingOutlined, dir: null }
+    case SortMethod.NAME_DESC:
+      return { icon: SortDescendingOutlined, dir: null }
+    case SortMethod.DATE_ASC:
+      return { icon: ClockCircleOutlined, dir: ArrowUpOutlined }
+    case SortMethod.DATE_DESC:
+      return { icon: ClockCircleOutlined, dir: ArrowDownOutlined }
+    case SortMethod.CREATED_TIME_ASC:
+      return { icon: CalendarOutlined, dir: ArrowUpOutlined }
+    case SortMethod.CREATED_TIME_DESC:
+      return { icon: CalendarOutlined, dir: ArrowDownOutlined }
+    case SortMethod.SIZE_ASC:
+      return { icon: DatabaseOutlined, dir: ArrowUpOutlined }
+    case SortMethod.SIZE_DESC:
+      return { icon: DatabaseOutlined, dir: ArrowDownOutlined }
+    case SortMethod.SHUFFLE:
+      return { icon: SwapOutlined, dir: null }
+  }
+})
 const { getGenDiff, changeIndchecked, seedChangeChecked, getRawGenParams, getGenDiffWatchDep } = useGenInfoDiff()
 
 // 双击空白处返回容易误触，暂时禁用
@@ -160,21 +205,30 @@ const onFlattenFolderClick = async () => {
     cancelText: t('cancel'),
     onOk: async () => {
       // Step 3: Execute flatten
+      const folder = currLocation.value
+      // the server moves files even if the request fails half way (timeout) or some files fail: whatever the
+      // outcome, the files of the subfolders may have other paths now
+      const syncViews = () => {
+        // the grids load the tags of the files they show (the lists are replaced a moment later)
+        tagStore.invalidateTagCache()
+        // every pane that shows the folder, a folder in it or a folder above it, not only this one
+        globalEvents.emit('refreshFileView', { paths: [folder] })
+      }
       try {
         message.loading({ content: t('flattenFolderExecuting'), key: 'flatten', duration: 0 })
-        const result = await flattenFolder({ folder_path: currLocation.value, dry_run: false })
+        const result = await flattenFolder({ folder_path: folder, dry_run: false })
         message.destroy('flatten')
+        syncViews()
 
         if (result.success) {
           message.success(t('flattenFolderSuccess', { count: result.moved_files }))
-          // Refresh the view
-          refresh()
         } else {
           message.error(`${t('error')}: ${result.errors?.join(', ')}`)
         }
       } catch (e: any) {
         message.destroy('flatten')
         message.error(e.message || String(e))
+        syncViews()
       }
     }
   })
@@ -225,10 +279,9 @@ onMounted(() => {
             nextTick(() => {
               console.log('Found target file in stack view:', targetFile, 'at index', targetIdx)
               scrollToIndex(targetIdx)
-              // Trigger preview by setting previewIdx and fullscreenPreviewInitialUrl
-              setTimeout(() => {
-                openImageFullscreenPreview(targetIdx,stackViewEl.value!)
-              }, 300)
+              // 应用级预览只依赖 previewIdx，不需要等 DOM 渲染完再模拟点击
+              previewIdx.value = targetIdx
+              previewing.value = true
             })
           }
         }
@@ -326,6 +379,12 @@ onMounted(() => {
             :getPopupContainer="(trigger: any) => trigger.parentNode as HTMLDivElement">
             <a class="opt" @click.prevent>
               {{ $t('more') }}
+              <a-tooltip v-if="folderSortHint && folderSortIcon" :title="folderSortTip">
+                <span class="folder-sort-hint">
+                  <component :is="folderSortIcon.icon" />
+                  <component :is="folderSortIcon.dir" v-if="folderSortIcon.dir" class="folder-sort-dir" />
+                </span>
+              </a-tooltip>
             </a>
             <template #overlay>
               <div style="
@@ -341,7 +400,7 @@ onMounted(() => {
                   wrapperCol: { span: 14 }
                 }">
                   <a-form-item :label="$t('gridCellWidth')">
-                    <numInput v-model="cellWidth" :max="1024" :min="64" :step="8" />
+                    <GridCellLevelSlider v-model:value="cellTarget" />
                   </a-form-item>
                   <a-form-item :label="$t('sortingMethod')">
                     <search-select v-model:value="sortMethod" @click.stop :conv="sortMethodConv"
@@ -382,21 +441,20 @@ onMounted(() => {
         <RecycleScroller class="file-list" :items="sortedFiles" ref="scroller" @scroll="onScroll"
           :item-size="itemSize.first" key-field="fullpath" :item-secondary-size="itemSize.second"
           :gridItems="gridItems">
-          <template v-slot="{ item: file, index: idx }">
+          <template v-slot="{ item: file, index: idx, active }">
             <!-- idx 和file有可能丢失 -->
-            <file-item :idx="parseInt(idx)" :file="file"
-              :full-screen-preview-image-url="sortedFiles[previewIdx] ? toImageUrl(sortedFiles[previewIdx]) : ''"
+            <file-item :idx="parseInt(idx)" :file="file" :active="active"
               v-model:show-menu-idx="showMenuIdx" :selected="multiSelectedIdxs.includes(idx)" :cell-width="cellWidth"
               @file-item-click="onFileItemClick" @dragstart="onFileDragStart" @dragend="onFileDragEnd"
-              @preview-visible-change="onPreviewVisibleChange" @context-menu-click="onContextMenuClick"
+              @context-menu-click="onContextMenuClick"
               @drop-to-folder="onDropToFolder"
               @tiktok-view="(_file, idx) => openTiktokViewWithFiles(sortedFiles, idx)"
               :is-selected-mutil-files="multiSelectedIdxs.length > 1"
+              :enable-builtin-preview="false"
               :enable-change-indicator="changeIndchecked"
               :seed-change-checked="seedChangeChecked"
               :get-gen-diff="getGenDiff"
               :get-gen-diff-watch-dep="getGenDiffWatchDep"
-              :previewing="previewing"
               :cover-files="dirCoverCache.get(file.fullpath)"/>
           </template>
           <template #after>
@@ -412,10 +470,10 @@ onMounted(() => {
           <LeftCircleOutlined @click="previewImgMove('prev')" :class="{ disable: !canPreview('prev') }" />
           <RightCircleOutlined @click="previewImgMove('next')" :class="{ disable: !canPreview('next') }" />
         </div>
+        <FullscreenPreview :files="sortedFiles" :preview-idx="previewIdx" :previewing="previewing"
+          @visible-change="onPreviewVisibleChange" />
       </div>
     </div>
-    <fullScreenContextMenu v-if="previewing" :file="sortedFiles[previewIdx]" :idx="previewIdx"
-      @context-menu-click="onContextMenuClick" />
     <BaseFileListInfo :file-num="sortedFiles.length" :selected-file-num="multiSelectedIdxs.length" />
   </ASpin>
 </template>
@@ -461,6 +519,29 @@ onMounted(() => {
   height: var(--pane-max-height);
 }
 
+.has-info-panel .container {
+  display: flex;
+  flex-direction: column;
+
+  .location-bar, .actions {
+    flex-wrap: wrap;
+  }
+
+  .breadcrumb, .actions {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .location-act {
+    flex-shrink: 0;
+  }
+
+  .view {
+    flex: 1;
+    min-height: 0;
+  }
+}
+
 .location-bar {
   padding: 4px 16px;
   background: var(--zp-primary-background);
@@ -498,6 +579,20 @@ onMounted(() => {
 
   a.opt {
     margin-left: 8px;
+  }
+
+  .folder-sort-hint {
+    display: inline-flex;
+    align-items: center;
+    margin-left: 3px;
+    font-size: 12px;
+    opacity: 0.7;
+    vertical-align: -1px;
+
+    .folder-sort-dir {
+      font-size: 10px;
+      margin-left: 1px;
+    }
   }
 }
 

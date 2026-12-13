@@ -1,17 +1,21 @@
 <script setup lang="ts">
 import { onMounted, watch, ref } from 'vue'
-import { getGlobalSetting, setAppFeSetting } from './api'
+import { getGlobalSetting, setAppFeSetting, waitForServerReady, timeline, flushTimeline } from './api'
 import { useGlobalStore, presistKeys } from './store/useGlobalStore'
 import { useWorkspeaceSnapshot } from './store/useWorkspeaceSnapshot'
 import { getQuickMovePaths } from '@/page/taskRecord/autoComplete'
 import SplitViewTab from '@/page/SplitViewTab/SplitViewTab.vue'
 import OrganizeJobsPanel from '@/components/OrganizeJobsPanel.vue'
+import BackgroundMaintenanceModal from '@/components/BackgroundMaintenanceModal.vue'
+import IndexStatusIndicator from '@/components/IndexStatusIndicator.vue'
+import { initBackgroundMaintenance } from '@/composables/useBackgroundMaintenance'
 import OrganizePreview from '@/page/OrganizeFiles/OrganizePreview.vue'
 import SmartOrganizeConfigModal from '@/components/SmartOrganizeConfigModal.vue'
 import PromptEditorModal from '@/components/PromptEditorModal.vue'
 import { Dict, createReactiveQueue, globalEvents, useGlobalEventListen } from './util'
 import { resolveQueryActions } from './queryActions'
 import { refreshTauriConf, tauriConf } from './util/tauriAppConf'
+import { checkDesktopUpdateOnStartup } from './desktopUpdate'
 import { openModal } from './taurilaunchModal'
 import { isTauri } from './util/env'
 import { delay } from 'vue3-ts-util'
@@ -21,10 +25,28 @@ import { message } from 'ant-design-vue'
 import { t } from './i18n'
 import type { OrganizeFilesPreviewResp } from '@/api/organize'
 import { getOrganizeFilesStatus } from '@/api/organize'
+import { finishOrganize } from '@/util/smartOrganize'
 
 const globalStore = useGlobalStore()
 const wsStore = useWorkspeaceSnapshot()
 const queue = createReactiveQueue()
+
+// 桌面版启动时等待本地服务和图库设置就绪。
+// 这段时间给个明确的提示（而不是让用户对着骨架屏猜是不是卡死了）。
+const booting = ref(false)
+const bootWaited = ref(0)
+const bootDone = ref(false)
+let bootTimer: ReturnType<typeof setInterval> | undefined
+const bootFinish = once(() => {
+  booting.value = false
+  bootDone.value = true
+  if (bootTimer) {
+    clearInterval(bootTimer)
+    bootTimer = undefined
+  }
+  timeline('fe_loaded')
+  flushTimeline()
+})
 
 // Organize preview modal state
 const showOrganizePreview = ref(false)
@@ -49,6 +71,7 @@ const handleOrganizePreviewConfirmed = async () => {
   showOrganizePreview.value = false
   const jobId = currentOrganizePreview.value?.job_id
   const folderPaths = globalStore.getOrganizeJob(jobId || '')?.folder_paths || []
+  const destFolder = currentOrganizePreview.value?.dest_folder
   currentOrganizePreview.value = null
 
   if (!jobId) return
@@ -73,10 +96,12 @@ const handleOrganizePreviewConfirmed = async () => {
         globalStore.removeOrganizeJob(jobId)
         message.success(t('organizeComplete'))
         // Trigger refresh
-        globalEvents.emit('refreshFileView', { paths: folderPaths })
+        finishOrganize(folderPaths, destFolder)
       } else if (status.status === 'error') {
         isMovingFiles.value = false
         message.error(`${t('organizeFailed')}: ${status.error}`)
+        // some folders may have been moved before the error
+        finishOrganize(folderPaths, destFolder)
       } else {
         // Still in other status, keep polling
         setTimeout(pollMoving, 500)
@@ -148,8 +173,29 @@ const restoreWorkspaceSnapshot = once( async () => {
 useGlobalEventListen('updateGlobalSetting', async () => {
   await refreshTauriConf()
   console.log(tauriConf.value)
-  const resp = await getGlobalSetting()
+  timeline('fe_update_global_setting')
+  // 首次启动显示等待提示；后续手动刷新 global setting 不再显示
+  if (isTauri && !bootDone.value) {
+    booting.value = true
+    bootWaited.value = 0
+    if (bootTimer) {
+      clearInterval(bootTimer)
+    }
+    bootTimer = setInterval(() => {
+      bootWaited.value += 1
+    }, 1000)
+  }
+  // 桌面版后端sidecar可能还没监听端口，先等它就绪再请求，避免首次打开弹"发生了个错误"
+  await waitForServerReady()
+  timeline('fe_server_ready')
+  await flushTimeline()
+  const resp = await getGlobalSetting().catch((error) => {
+    bootFinish()
+    throw error
+  })
   globalStore.conf = resp
+  bootFinish()
+  if (isTauri && tauriConf.value?.updater) void checkDesktopUpdateOnStartup()
   const r = await getQuickMovePaths(resp)
   globalStore.quickMovePaths = r.filter((v) => v?.dir?.trim?.())
 
@@ -221,17 +267,29 @@ onMounted(async () => {
     openModal()
   }
   globalEvents.emit('updateGlobalSetting')
-
+  // 后台静默维护（实验性）：全局初始化配置 + 状态轮询（内部等后端就绪，失败静默）
+  void initBackgroundMaintenance()
 })
 </script>
 
 <template>
+  <!-- 桌面版在本地服务就绪前显示等待提示 -->
+  <div v-if="booting" class="iib-booting">
+    <a-spin size="large" />
+    <div class="iib-booting-title">{{ t('startingLocalService') }}</div>
+    <div class="iib-booting-desc">{{ t('startingLocalServiceHint') }}</div>
+    <div v-if="bootWaited >= 2" class="iib-booting-desc">{{ t('startingLocalServiceElapsed', { n: bootWaited }) }}</div>
+  </div>
   <a-skeleton :loading="!queue.isIdle">
     <SplitViewTab />
   </a-skeleton>
 
   <!-- Organize Jobs Progress Panel -->
   <OrganizeJobsPanel @open-preview="handleOpenOrganizePreview" />
+
+  <!-- Background silent maintenance: 全局轻量状态胶囊 + 共用的设置 modal -->
+  <IndexStatusIndicator />
+  <BackgroundMaintenanceModal />
 
   <!-- Organize Preview Modal -->
   <a-modal
@@ -269,6 +327,35 @@ onMounted(async () => {
 </template>
 
 <style>
+.iib-booting {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3000;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  text-align: center;
+  padding: 0 16px;
+}
+
+.iib-booting-title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.iib-booting-desc {
+  font-size: 13px;
+  opacity: 0.85;
+  max-width: 72vw;
+}
+
 .moving-files-overlay {
   position: fixed;
   top: 0;

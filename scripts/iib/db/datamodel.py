@@ -4,10 +4,12 @@ import random
 from sqlite3 import Connection, connect
 from enum import Enum
 import sqlite3
+import time
 from typing import Dict, List, Optional, TypedDict, Union
 from scripts.iib.tool import (
     cwd,
     get_modified_date,
+    get_formatted_date,
     human_readable_size,
     tags_translate,
     is_dev,
@@ -35,6 +37,34 @@ class Cursor:
     def __init__(self, has_next=True, next=""):
         self.has_next = has_next
         self.next = next
+
+
+def make_page_cursor(date, image_id) -> str:
+    """Build the cursor for the next page from the last row of this page.
+
+    image.date is not unique (a bulk scan stamps hundreds of images with the
+    same second), so the id is carried along as a tiebreaker.
+    """
+    return "{}|{}".format(date, image_id)
+
+
+def page_cursor_clause(cursor: str, params: List, table="image"):
+    """WHERE fragment continuing after `cursor`, appending its params.
+
+    Returns None when there is no cursor. Cursors written by older versions
+    were a bare date; those still work, minus the tiebreaker.
+    """
+    if not cursor:
+        return None
+    date, sep, image_id = cursor.rpartition("|")
+    if sep:
+        try:
+            params.extend((date, date, int(image_id)))
+            return "({t}.date < ? OR ({t}.date = ? AND {t}.id < ?))".format(t=table)
+        except ValueError:
+            pass
+    params.append(cursor)
+    return "({}.date < ?)".format(table)
 
 
 class DataBase:
@@ -65,6 +95,8 @@ class DataBase:
     def init(clz):
         # 创建连接并打开数据库
         conn = connect(clz.get_db_file_path())
+        # 后台 worker 与请求线程可能同时写库：遇到锁时最多等待 5s 而不是立刻抛错
+        conn.execute("PRAGMA busy_timeout=5000")
 
         # # 禁用 WAL 模式，使用传统的 DELETE 日志模式
         # conn.execute("PRAGMA journal_mode=DELETE")
@@ -86,14 +118,54 @@ class DataBase:
             GlobalSetting.create_table(conn)
             ImageEmbedding.create_table(conn)
             ImageEmbeddingFail.create_table(conn)
+            ImageHash.create_table(conn)
             TopicTitleCache.create_table(conn)
             TopicClusterCache.create_table(conn)
+            UserTagPending.create_table(conn)
         finally:
             conn.commit()
         clz.num += 1
         if is_dev:
             print(f"当前连接数{clz.num}")
         return conn
+
+
+def commit_with_retry(conn: Connection, retries: int = 5) -> None:
+    """Commit, retrying transient SQLite lock/busy errors (0.2s * 2^n backoff).
+
+    后台索引线程和请求线程各持有一个连接，同时写入时 commit 可能遇到
+    "database is locked"。busy_timeout 之外再加一层重试，避免整批扫描失败。
+    """
+    attempts = max(1, int(retries))
+    delay = 0.2
+    for attempt in range(attempts):
+        try:
+            conn.commit()
+            return
+        except sqlite3.OperationalError as e:
+            message = str(e).lower()
+            transient = "locked" in message or "busy" in message
+            if not transient or attempt >= attempts - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+
+
+def is_gone(path: str) -> bool:
+    """Is there no such file any more? Anything else than "not found" (no permission, I/O error) says nothing."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def tree_bounds(folder_path: str):
+    """Range [low, high) of the paths below a folder, in the binary order of the path columns."""
+    prefix = os.path.normpath(folder_path).rstrip(os.sep) + os.sep
+    return prefix, prefix[:-1] + chr(ord(os.sep) + 1)
 
 
 class Image:
@@ -119,12 +191,30 @@ class Image:
         }
 
     def save(self, conn):
+        """Insert or update this image by path.
+
+        Upsert instead of INSERT OR REPLACE so re-indexing an existing file keeps
+        its row id (image_tag / image_embedding references stay valid) and keeps
+        a manually edited exif (exif_edited=1) intact.
+        """
         with closing(conn.cursor()) as cur:
             cur.execute(
-                "INSERT OR REPLACE INTO image (path, exif, exif_edited, size, date) VALUES (?, ?, ?, ?, ?)",
+                """INSERT INTO image (path, exif, exif_edited, size, date) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    exif = excluded.exif,
+                    size = excluded.size,
+                    date = excluded.date
+                """,
                 (self.path, self.exif, int(self.exif_edited), self.size, self.date),
             )
-            self.id = cur.lastrowid
+            # lastrowid 对 upsert 不可靠：回读真实 id / exif_edited（冲突行保留原 exif_edited）
+            cur.execute(
+                "SELECT id, exif_edited FROM image WHERE path = ?", (self.path,)
+            )
+            row = cur.fetchone()
+            if row is not None:
+                self.id = row[0]
+                self.exif_edited = bool(row[1])
 
     def update_exif(self, conn: Connection, exif: str, mark_edited: bool = True):
         """更新图片的 exif 信息并标记为已编辑"""
@@ -140,6 +230,10 @@ class Image:
         self.path = os.path.normpath(new_path)
         with closing(conn.cursor()) as cur:
             if force: # force update path
+                # the overwritten row takes its image hash and pairs with it
+                ImageHash.delete(
+                    cur, [r[0] for r in cur.execute("SELECT id FROM image WHERE path = ?", (self.path,)).fetchall()]
+                )
                 cur.execute("DELETE FROM image WHERE path = ?", (self.path,))
             cur.execute("UPDATE image SET path = ? WHERE id = ?", (self.path, self.id))
 
@@ -227,9 +321,51 @@ class Image:
             # so deletion works regardless of FK settings and keeps DB clean.
             cur.execute("DELETE FROM image_embedding WHERE image_id = ?", (int(image_id),))
             cur.execute("DELETE FROM image_embedding_fail WHERE image_id = ?", (int(image_id),))
+            ImageHash.delete(cur, [int(image_id)])
             cur.execute("DELETE FROM image_tag WHERE image_id = ?", (int(image_id),))
             cur.execute("DELETE FROM image WHERE id = ?", (image_id,))
             conn.commit()
+
+    @classmethod
+    def remove_unchanged_missing(cls, conn: Connection, rows: List[tuple]) -> int:
+        """Remove the rows (id, path) whose file is gone, unless the row has changed its path meanwhile.
+
+        Moving a file in IIB moves it on disk first and updates the row afterwards, so a row is
+        only deleted by id *and* the path that was seen missing. The cascade (tags with their
+        counts, embeddings) covers the rows that were really deleted. Returns how many were.
+        """
+        removed = 0
+        for start in range(0, len(rows), 500):
+            try:
+                with closing(conn.cursor()) as cur:
+                    ids = []
+                    for image_id, path in rows[start : start + 500]:
+                        # checked right before the delete, not when the row was picked
+                        if not is_gone(path):
+                            continue
+                        cur.execute("DELETE FROM image WHERE id = ? AND path = ?", (image_id, path))
+                        if cur.rowcount:
+                            ids.append(image_id)
+                    if ids:
+                        placeholders = ",".join("?" * len(ids))
+                        cur.execute(
+                            f"SELECT tag_id, COUNT(*) FROM image_tag WHERE image_id IN ({placeholders}) GROUP BY tag_id",
+                            ids,
+                        )
+                        for tag_id, n in cur.fetchall():
+                            Tag.add_count(conn, tag_id, -n)
+                        for table in ("image_tag", "image_embedding", "image_embedding_fail"):
+                            cur.execute(f"DELETE FROM {table} WHERE image_id IN ({placeholders})", ids)
+                        ImageHash.delete(cur, ids)
+                commit_with_retry(conn)
+                removed += len(ids)
+            except Exception as e:
+                conn.rollback()
+                from scripts.iib.logger import logger
+
+                logger.error("Failed to remove the rows of missing files: %s", e)
+                return removed
+        return removed
 
     @classmethod
     def safe_batch_remove(cls, conn: Connection, image_ids: List[int]) -> None:
@@ -248,6 +384,7 @@ class Image:
                     f"DELETE FROM image_embedding_fail WHERE image_id IN ({placeholders})",
                     image_ids,
                 )
+                ImageHash.delete(cur, image_ids)
                 cur.execute(
                     f"DELETE FROM image_tag WHERE image_id IN ({placeholders})",
                     image_ids,
@@ -263,7 +400,7 @@ class Image:
     @classmethod
     def find_by_substring(
         cls, conn: Connection, substring: str, limit: int = 500, cursor="", regexp="", path_only=False,
-        folder_paths: List[str] = [], media_type: str = None
+        folder_paths: List[str] = [], media_type: str = None, and_tags: List[int] = None
     ) -> tuple[List["Image"], Cursor]:
         api_cur = Cursor()
         with closing(conn.cursor()) as cur:
@@ -283,9 +420,9 @@ class Image:
                 else:
                     where_clauses.append("(path LIKE ? OR exif LIKE ?)")
                     params.extend((f"%{substring}%", f"%{substring}%"))
-            if cursor:
-                where_clauses.append("(date < ?)")
-                params.append(cursor)
+            cursor_clause = page_cursor_clause(cursor, params)
+            if cursor_clause:
+                where_clauses.append(cursor_clause)
             if folder_paths:
                 folder_clauses = []
                 for folder_path in folder_paths:
@@ -305,11 +442,28 @@ class Image:
                 params.append(media_type_name)
             else:
                 sql = "SELECT * FROM image"
+
+            # 标签过滤，语义为"同时含有全部所选标签"
+            if and_tags:
+                tag_ids = list(dict.fromkeys(and_tags))
+                where_clauses.append(
+                    """(image.id IN (
+  SELECT image_id
+  FROM image_tag
+  WHERE tag_id IN ({})
+  GROUP BY image_id
+  HAVING COUNT(DISTINCT tag_id) = ?
+))""".format(
+                        ",".join("?" * len(tag_ids))
+                    )
+                )
+                params.extend(tag_ids)
+                params.append(len(tag_ids))
             
             if where_clauses:
                 sql += " WHERE "
                 sql += " AND ".join(where_clauses)
-            sql += " ORDER BY date DESC LIMIT ? "
+            sql += " ORDER BY image.date DESC, image.id DESC LIMIT ? "
             params.append(limit)
             cur.execute(sql, params)
             rows = cur.fetchall()
@@ -324,8 +478,11 @@ class Image:
             else:
                 deleted_ids.append(img.id)
         cls.safe_batch_remove(conn, deleted_ids)
-        if images:
-            api_cur.next = str(images[-1].date)
+        if rows:
+            # Advance past the last row read, not the last row kept: a trailing
+            # run of deleted files would otherwise rewind the cursor.
+            last = cls.from_row(rows[-1])
+            api_cur.next = make_page_cursor(last.date, last.id)
         return images, api_cur
     
     @classmethod
@@ -383,25 +540,30 @@ class ImageEmbedding:
     def compute_text_hash(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
+    _BATCH_SIZE = 900  # SQLite default max variable number is 999
+
     @classmethod
     def get_by_image_ids(cls, conn: Connection, image_ids: List[int]):
         if not image_ids:
             return {}
-        placeholders = ",".join("?" * len(image_ids))
-        query = f"SELECT image_id, model, dim, text_hash, vec, updated_at FROM image_embedding WHERE image_id IN ({placeholders})"
-        with closing(conn.cursor()) as cur:
-            cur.execute(query, image_ids)
-            rows = cur.fetchall()
         res = {}
-        for row in rows:
-            res[row[0]] = {
-                "image_id": row[0],
-                "model": row[1],
-                "dim": row[2],
-                "text_hash": row[3],
-                "vec": row[4],
-                "updated_at": row[5],
-            }
+        with closing(conn.cursor()) as cur:
+            for i in range(0, len(image_ids), cls._BATCH_SIZE):
+                batch = image_ids[i : i + cls._BATCH_SIZE]
+                placeholders = ",".join("?" * len(batch))
+                cur.execute(
+                    f"SELECT image_id, model, dim, text_hash, vec, updated_at FROM image_embedding WHERE image_id IN ({placeholders})",
+                    batch,
+                )
+                for row in cur.fetchall():
+                    res[row[0]] = {
+                        "image_id": row[0],
+                        "model": row[1],
+                        "dim": row[2],
+                        "text_hash": row[3],
+                        "vec": row[4],
+                        "updated_at": row[5],
+                    }
         return res
 
     @classmethod
@@ -437,6 +599,8 @@ class ImageEmbeddingFail:
     for known-failing inputs. This helps keep clustering/search usable by skipping bad items.
     """
 
+    _BATCH_SIZE = 900  # SQLite default max variable number is 999
+
     @classmethod
     def create_table(cls, conn: Connection):
         with closing(conn.cursor()) as cur:
@@ -457,20 +621,21 @@ class ImageEmbeddingFail:
         if not image_ids:
             return {}
         ids = [int(x) for x in image_ids]
-        placeholders = ",".join(["?"] * len(ids))
-        with closing(conn.cursor()) as cur:
-            cur.execute(
-                f"SELECT image_id, text_hash, error, updated_at FROM image_embedding_fail WHERE model = ? AND image_id IN ({placeholders})",
-                (str(model), *ids),
-            )
-            rows = cur.fetchall()
         out: Dict[int, Dict] = {}
-        for image_id, text_hash, error, updated_at in rows or []:
-            out[int(image_id)] = {
-                "text_hash": str(text_hash or ""),
-                "error": str(error or ""),
-                "updated_at": str(updated_at or ""),
-            }
+        with closing(conn.cursor()) as cur:
+            for i in range(0, len(ids), cls._BATCH_SIZE):
+                batch = ids[i : i + cls._BATCH_SIZE]
+                placeholders = ",".join(["?"] * len(batch))
+                cur.execute(
+                    f"SELECT image_id, text_hash, error, updated_at FROM image_embedding_fail WHERE model = ? AND image_id IN ({placeholders})",
+                    (str(model), *batch),
+                )
+                for image_id, text_hash, error, updated_at in cur.fetchall() or []:
+                    out[int(image_id)] = {
+                        "text_hash": str(text_hash or ""),
+                        "error": str(error or ""),
+                        "updated_at": str(updated_at or ""),
+                    }
         return out
 
     @classmethod
@@ -500,6 +665,85 @@ class ImageEmbeddingFail:
     def delete(cls, conn: Connection, *, image_id: int, model: str):
         with closing(conn.cursor()) as cur:
             cur.execute("DELETE FROM image_embedding_fail WHERE image_id = ? AND model = ?", (int(image_id), str(model)))
+
+
+class ImageHash:
+    """
+    Pixel hash and perceptual hash per image, the basis of the image groups (scripts/iib/image_hash.py).
+
+    phash is NULL for flat images. A row is current only while its version is HASH_VERSION and its size and
+    date are those of the image row. status 'fail' records an image that could not be decoded (error says
+    why), so it is not retried on every run.
+
+    image_hash_pair holds the pairs of images whose pHashes are at most 12 bits apart (a < b are image ids).
+    paired is 0 until the image has been compared with the others; a new hash row starts unpaired.
+    """
+
+    @classmethod
+    def create_table(cls, conn: Connection):
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS image_hash (
+                    image_id INTEGER PRIMARY KEY,
+                    pixel_sha TEXT,
+                    phash INTEGER,
+                    gray BLOB,
+                    version INTEGER NOT NULL,
+                    size INTEGER,
+                    date TEXT,
+                    status TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    error TEXT,
+                    paired INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (image_id) REFERENCES image(id)
+                )"""
+            )
+            try:
+                cur.execute("ALTER TABLE image_hash ADD COLUMN paired INTEGER NOT NULL DEFAULT 0")
+            except sqlite3.OperationalError:
+                # the column exists
+                pass
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS image_hash_pair (
+                    a INTEGER NOT NULL,
+                    b INTEGER NOT NULL,
+                    distance INTEGER NOT NULL,
+                    PRIMARY KEY (a, b)
+                ) WITHOUT ROWID"""
+            )
+            cur.execute("CREATE INDEX IF NOT EXISTS image_hash_pair_idx_b ON image_hash_pair(b)")
+
+    @classmethod
+    def delete_pairs(cls, cur, image_ids: List[int]) -> None:
+        for i in range(0, len(image_ids), 400):
+            batch = image_ids[i : i + 400]
+            marks = ",".join("?" * len(batch))
+            cur.execute(f"DELETE FROM image_hash_pair WHERE a IN ({marks}) OR b IN ({marks})", batch + batch)
+
+    @classmethod
+    def delete(cls, cur, image_ids: List[int]) -> None:
+        """Delete the hash rows of the images and the pairs they are part of. The caller commits."""
+        cls.delete_pairs(cur, image_ids)
+        for i in range(0, len(image_ids), 900):
+            batch = image_ids[i : i + 900]
+            cur.execute(f"DELETE FROM image_hash WHERE image_id IN ({','.join('?' * len(batch))})", batch)
+
+    @classmethod
+    def upsert_many(cls, conn: Connection, rows: List[tuple]) -> None:
+        """rows: (image_id, pixel_sha, phash, gray, version, size, date, status, error).
+
+        Rows of images that were deleted meanwhile are skipped. A stored row starts unpaired and its
+        pairs are dropped (the hash may have changed). The caller commits.
+        """
+        now = datetime.now().isoformat()
+        with closing(conn.cursor()) as cur:
+            cls.delete_pairs(cur, [r[0] for r in rows])
+            cur.executemany(
+                """INSERT OR REPLACE INTO image_hash
+                   (image_id, pixel_sha, phash, gray, version, size, date, status, error, updated_at)
+                   SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM image WHERE id = ?)""",
+                [(*r, now, r[0]) for r in rows],
+            )
 
 
 class TopicTitleCache:
@@ -725,6 +969,38 @@ class TopicClusterCache:
                 ),
             )
 
+class UserTagPending:
+    """Tag assignments imported before their image was indexed.
+
+    User data exports are keyed by file path, so importing right after deleting
+    `iib.db` (before the index has been rebuilt) cannot resolve images yet.
+    Those assignments are parked here and applied automatically once the file
+    shows up in the `image` table (see scripts/iib/userdata.py apply_pending).
+    """
+
+    @classmethod
+    def create_table(cls, conn: Connection):
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                """CREATE TABLE IF NOT EXISTS user_tag_pending (
+                    image_path TEXT NOT NULL,
+                    tag_name TEXT NOT NULL,
+                    tag_type TEXT NOT NULL,
+                    created_at TEXT,
+                    PRIMARY KEY (image_path, tag_name, tag_type)
+                )"""
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS user_tag_pending_idx_path ON user_tag_pending(image_path)"
+            )
+
+    @classmethod
+    def count(cls, conn: Connection) -> int:
+        with closing(conn.cursor()) as cur:
+            cur.execute("SELECT COUNT(*) FROM user_tag_pending")
+            return int(cur.fetchone()[0] or 0)
+
+
 class Tag:
     def __init__(self, name: str, score: int, type: str, count=0, color = ""):
         self.name = name
@@ -820,24 +1096,40 @@ class Tag:
     @classmethod
     def get_or_create(cls, conn: Connection, name: str, type: str):
         assert name and type
-        
+
         # Validate tag name
         error_name = cls.validate_tag_name(name)
         if error_name:
             # Return None for invalid tag names
             return None
-        
+
         with closing(conn.cursor()) as cur:
+            # 不要用 REPLACE：UNIQUE(name,type) 上的 REPLACE 会删旧行换新 id，
+            # 导致 image_tag / tag 的 count 出现孤儿引用。DO NOTHING 保持 id 稳定。
+            cur.execute(
+                """INSERT INTO tag (name, score, type, count, color) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(name, type) DO NOTHING
+                """,
+                (name, 0, type, 0, ""),
+            )
             cur.execute(
                 "SELECT tag.* FROM tag WHERE name = ? and type = ?", (name, type)
             )
             row = cur.fetchone()
             if row is None:
-                tag = cls(name=name, score=0, type=type)
-                tag.save(conn)
-                return tag
-            else:
-                return cls.from_row(row)
+                return None
+            return cls.from_row(row)
+
+    @classmethod
+    def add_count(cls, conn: Connection, tag_id: int, increment: int) -> None:
+        """原子增加标签计数（在调用方事务内执行，避免整行 UPDATE OR REPLACE 的竞态）。"""
+        if not tag_id or not increment:
+            return
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                "UPDATE tag SET count = count + ? WHERE id = ?",
+                (int(increment), int(tag_id)),
+            )
 
     @classmethod
     def from_row(cls, row: tuple):
@@ -1013,9 +1305,10 @@ class ImageTag:
                 print(folder_path)
             where_clauses.append("(" + " OR ".join(folder_clauses) + ")")
 
-        if cursor and not random_sort:
-            where_clauses.append("(image.date < ?)")
-            params.append(cursor)
+        if not random_sort:
+            cursor_clause = page_cursor_clause(cursor, params)
+            if cursor_clause:
+                where_clauses.append(cursor_clause)
         if where_clauses:
             query += " WHERE " + " AND ".join(where_clauses)
         query += " GROUP BY image.id"
@@ -1033,7 +1326,7 @@ class ImageTag:
                 except (ValueError, TypeError):
                     pass  # Invalid cursor, start from beginning
         else:
-            query += " ORDER BY date DESC LIMIT ?"
+            query += " ORDER BY image.date DESC, image.id DESC LIMIT ?"
         params.append(limit)
         api_cur = Cursor()
         with closing(conn.cursor()) as cur:
@@ -1049,14 +1342,15 @@ class ImageTag:
                     deleted_ids.append(img.id)
             Image.safe_batch_remove(conn, deleted_ids)
             api_cur.has_next = len(rows) >= limit
-            if images:
-                if random_sort:
+            if random_sort:
+                if images:
                     # For random sort, use offset-based cursor
                     current_offset = int(cursor) if cursor else 0
                     api_cur.next = str(current_offset + len(images))
-                else:
-                    # For date sort, use date-based cursor
-                    api_cur.next = str(images[-1].date)
+            elif rows:
+                # Advance past the last row read, not the last row kept: a
+                # trailing run of deleted files would otherwise rewind.
+                api_cur.next = make_page_cursor(rows[-1][3], rows[-1][0])
             return images, api_cur
 
     @classmethod
@@ -1138,22 +1432,31 @@ class Folder:
     @classmethod
     def update_modified_date_or_create(cls, conn: Connection, folder_path: str):
         folder_path = os.path.normpath(folder_path)
+        cls.set_modified_date(conn, folder_path, get_modified_date(folder_path))
+
+    @classmethod
+    def set_modified_date(
+        cls, conn: Connection, folder_path: str, modified_date: str
+    ):
+        """写入扫描水位。modified_date 由调用方提供，避免扫描结束后重新 stat 目录。"""
+        folder_path = os.path.normpath(folder_path)
         with closing(conn.cursor()) as cur:
-            cur.execute("SELECT * FROM folders WHERE path = ?", (folder_path,))
+            cur.execute("SELECT id FROM folders WHERE path = ?", (folder_path,))
             row = cur.fetchone()
             if row:
                 cur.execute(
                     "UPDATE folders SET modified_date = ? WHERE path = ?",
-                    (get_modified_date(folder_path), folder_path),
+                    (modified_date, folder_path),
                 )
             else:
                 cur.execute(
                     "INSERT INTO folders (path, modified_date) VALUES (?, ?)",
-                    (folder_path, get_modified_date(folder_path)),
+                    (folder_path, modified_date),
                 )
 
     @classmethod
-    def get_expired_dirs(cls, conn: Connection):
+    def get_expired_dirs(cls, conn: Connection, missing: Optional[List[str]] = None):
+        """Folders whose scan mark is outdated; the vanished ones are appended to `missing` if given."""
         dirs: List[str] = []
         with closing(conn.cursor()) as cur:
             cur.execute("SELECT * FROM folders")
@@ -1164,10 +1467,16 @@ class Folder:
                     dirs.append(ep.path)
             for row in result_set:
                 folder_path = row[1]
-                if (
-                    os.path.exists(folder_path)
-                    and get_modified_date(folder_path) != row[2]
-                ):
+                # 一次 os.stat 同时完成存在性和 mtime 检查（原先 exists + getmtime 两次 stat）
+                try:
+                    folder_stat = os.stat(folder_path)
+                except (FileNotFoundError, NotADirectoryError):
+                    if missing is not None:
+                        missing.append(folder_path)
+                    continue
+                except OSError:
+                    continue
+                if get_formatted_date(folder_stat.st_mtime) != row[2]:
                     dirs.append(folder_path)
             return unique_by(dirs, os.path.normpath)
 
@@ -1181,6 +1490,19 @@ class Folder:
     def remove_all(cls, conn: Connection):
         with closing(conn.cursor()) as cur:
             cur.execute("DELETE FROM folders")
+            conn.commit()
+
+    @classmethod
+    def remove_missing_under(cls, conn: Connection, folder_path: str):
+        """Remove the scan marks of a folder and the folders below it that no longer exist."""
+        low, high = tree_bounds(folder_path)
+        with closing(conn.cursor()) as cur:
+            cur.execute(
+                "SELECT id, path FROM folders WHERE path = ? OR (path >= ? AND path < ?)",
+                (os.path.normpath(folder_path), low, high),
+            )
+            ids = [(i,) for i, p in cur.fetchall() if is_gone(p)]
+            cur.executemany("DELETE FROM folders WHERE id = ?", ids)
             conn.commit()
 
 
@@ -1348,32 +1670,46 @@ class DirCoverCache:
                 CREATE TABLE IF NOT EXISTS dir_cover_cache (
                     folder_path TEXT PRIMARY KEY,
                     modified_time TEXT,
-                    media_files TEXT
+                    media_files TEXT,
+                    dep_dirs TEXT
                 )
             """)
+            try:
+                cur.execute("ALTER TABLE dir_cover_cache ADD COLUMN dep_dirs TEXT")
+            except sqlite3.OperationalError:
+                pass
 
     @classmethod
     def is_cache_expired(cls, conn, folder_path):
+        """
+        Expired unless the folder and every subfolder its cover was built from still have the mtime they had
+        before the build (dep_dirs, the folder itself included). A change below a subfolder does not touch the
+        parent's mtime, which is why the subfolders are listed. The map is bounded
+        (dir_cover_cache.MAX_DEP_DIRS), so this costs at most that many stat calls, whatever the size of the
+        tree. Rows of earlier formats (NULL, a list, a map without the folder itself) are rebuilt once.
+        """
         with closing(conn.cursor()) as cur:
-            cur.execute("SELECT modified_time FROM dir_cover_cache WHERE folder_path = ?", (folder_path,))
-            result = cur.fetchone()
-
-        if not result:
+            cur.execute("SELECT dep_dirs FROM dir_cover_cache WHERE folder_path = ?", (folder_path,))
+            row = cur.fetchone()
+        deps = json.loads(row[0]) if row and row[0] else None
+        if not isinstance(deps, dict) or folder_path not in deps:
+            return True
+        try:
+            return any(os.stat(p).st_mtime_ns != m for p, m in deps.items())
+        except OSError:
             return True
 
-        cached_time = datetime.fromisoformat(result[0])
-        folder_modified_time = os.path.getmtime(folder_path)
-        return datetime.fromtimestamp(folder_modified_time) > cached_time
-
     @classmethod
-    def cache_media_files(cls, conn, folder_path, media_files):
+    def cache_media_files(cls, conn, folder_path, media_files, dep_dirs=None):
         media_files_json = json.dumps(media_files)
+        dep_dirs_json = json.dumps(dep_dirs or {})
         with closing(conn.cursor()) as cur:
             cur.execute("""
-                INSERT INTO dir_cover_cache (folder_path, modified_time, media_files)
-                VALUES (?, ?, ?)
-                ON CONFLICT(folder_path) DO UPDATE SET modified_time = excluded.modified_time, media_files = excluded.media_files
-            """, (folder_path, datetime.now().isoformat(), media_files_json))
+                INSERT INTO dir_cover_cache (folder_path, modified_time, media_files, dep_dirs)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(folder_path) DO UPDATE SET modified_time = excluded.modified_time,
+                    media_files = excluded.media_files, dep_dirs = excluded.dep_dirs
+            """, (folder_path, datetime.now().isoformat(), media_files_json, dep_dirs_json))
             conn.commit()
 
     @classmethod
@@ -1435,10 +1771,7 @@ class GlobalSetting:
     @classmethod
     def get_all_settings(cls, conn):
         with closing(conn.cursor()) as cur:
-            cur.execute("SELECT * FROM global_setting")
-            rows = cur.fetchall()
-            settings = {}
-            for row in rows:
-                settings[row[1]] = json.loads(row[0])
-            return settings
+            # Large graph caches are read by key, not sent to the frontend.
+            cur.execute("SELECT name, setting_json FROM global_setting WHERE name NOT GLOB 'tag_graph_*'")
+            return {name: json.loads(raw) for name, raw in cur}
 

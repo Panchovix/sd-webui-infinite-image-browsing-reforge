@@ -1,5 +1,5 @@
 import type { GlobalConf } from '@/api'
-import type { ExtraPathType, MatchImageByTagsReq, Tag } from '@/api/db'
+import type { ExtraPathType, MatchImageByTagsReq, Tag, TagId } from '@/api/db'
 import type { OrganizeJobProgress, OrganizeFilesPreviewResp } from '@/api/organize'
 import { FileNodeInfo } from '@/api/files'
 import { i18n, t } from '@/i18n'
@@ -24,7 +24,7 @@ interface TabPaneBase {
 }
 
 interface OtherTabPane extends TabPaneBase {
-  type: 'global-setting' | 'tag-search' |  'batch-download' | 'workspace-snapshot' | 'random-image' | 'topic-search'
+  type: 'global-setting' | 'tag-search' |  'batch-download' | 'workspace-snapshot' | 'random-image' | 'topic-search' | 'trend' | 'image-groups' | 'image-variants'
 }
 
 export interface EmptyStartTabPane extends TabPaneBase  {
@@ -96,6 +96,7 @@ export interface TopicSearchMatchedImageGridTabPane extends TabPaneBase {
   type: 'topic-search-matched-image-grid'
   id: string
   title: string
+  subtitle?: string
   paths: string[]
 }
 export interface ImgSliTabPane extends TabPaneBase {
@@ -131,8 +132,12 @@ export interface FuzzySearchTabPane extends TabPaneBase {
   initialPathOnly?: boolean
   /** Initial media type filter value */
   initialMediaType?: 'all' | 'image' | 'video'
+  /** Initial AND-tag filter value */
+  initialAndTags?: TagId[]
   /** Whether to auto-search on mount */
   autoSearch?: boolean
+  /** Opened from a saved view; collapses editable filters by default */
+  fromView?: boolean
 }
 
 export type TabPane =
@@ -165,6 +170,9 @@ export interface Tab {
 }
 
 export type Shortcut = Record<`toggle_tag_${string}` | 'delete' | 'download' | `copy_to_${string}`| `move_to_${string}`, string | undefined>
+
+/** zoom state the fullscreen preview opens in (and returns to on image switch / double click) */
+export type PreviewInitialZoom = 'shrinkToFit' | 'fit' | 'oneToOne'
 
 export type DefaultInitinalPage = `workspace_snapshot_${string}` | 'empty' | 'last-workspace-state'
 
@@ -212,6 +220,8 @@ export const presistKeys = [
   'darkModeControl',
   'dontShowAgainNewImgOpts',
   'defaultSortingMethod',
+  'folderSortMethods',
+  'rememberSortPerFolder',
   'defaultGridCellWidth',
   'dontShowAgain',
   'lang',
@@ -225,6 +235,7 @@ export const presistKeys = [
   'shortcut',
   'ignoredConfirmActions',
   'previewBgOpacity',
+  'previewInitialZoom',
   'defaultInitinalPage',
   'autoRefreshWalkMode',
   'autoRefreshWalkModePosLimit',
@@ -234,9 +245,11 @@ export const presistKeys = [
   'batchDownloadPackOnly',
   'magicSwitchTiktokView',
   'showRandomImageInStartup',
+  'showRecentInStartup',
   'showTiktokNavigator',
   'autoUpdateIndex',
-  'fullscreenMenuBlockVisibility'
+  'fullscreenMenuBlockVisibility',
+  'fullscreenMenuActionVisibility'
 ]
 
 function cellWidthMap(x: number): number {
@@ -257,6 +270,9 @@ export const useGlobalStore = defineStore(
     const enableThumbnail = ref(true)
     const gridThumbnailResolution = ref(512)
     const defaultSortingMethod = ref(SortMethod.CREATED_TIME_DESC)
+    /** sorting chosen by the user per folder (key: normalized folder path) */
+    const folderSortMethods = ref<Record<string, SortMethod>>({})
+    const rememberSortPerFolder = ref(true)
     const defaultGridCellWidth = ref(256)
 
     try {
@@ -389,6 +405,7 @@ export const useGlobalStore = defineStore(
     const previewBgOpacity = ref(0.6)
     const magicSwitchTiktokView = ref(false)
     const showRandomImageInStartup = ref(true)
+    const showRecentInStartup = ref(true)
     const showTiktokNavigator = ref(false)
 
     // Fullscreen menu block visibility settings
@@ -399,6 +416,15 @@ export const useGlobalStore = defineStore(
       lrLayoutControl: true,
       draggableImage: true,
       tabs: true
+    })
+    const fullscreenMenuActionVisibility = ref({
+      openContextMenu: true,
+      download: true,
+      copyPrompt: true,
+      copyPositivePrompt: true,
+      aiAnalyzeTags: true,
+      tiktokView: true,
+      editPrompt: true
     })
 
     // ===== Organize Jobs Management =====
@@ -448,6 +474,8 @@ export const useGlobalStore = defineStore(
       showTiktokNavigator,
       darkModeControl,
       defaultSortingMethod,
+      folderSortMethods,
+      rememberSortPerFolder,
       defaultGridCellWidth,
       defaultChangeIndchecked: ref(true),
       defaultSeedChangeChecked: ref(false),
@@ -468,7 +496,6 @@ export const useGlobalStore = defineStore(
       onlyFoldersAndImages: ref(true), // 保留用于向后兼容
       fileTypeFilter: ref<('image' | 'video' | 'audio' | 'all')[]>(['image', 'video', 'audio']), // 新的多选过滤
       keepMultiSelect: ref(false),
-      fullscreenPreviewInitialUrl: ref(''),
       shortcut,
       pageFuncExportMap,
       dontShowAgain: ref(false),
@@ -477,6 +504,7 @@ export const useGlobalStore = defineStore(
       getShortPath,
       extraPathAliasMap,
       previewBgOpacity,
+      previewInitialZoom: ref<PreviewInitialZoom>('shrinkToFit'),
       defaultInitinalPage: ref<DefaultInitinalPage>('empty'),
       autoRefreshWalkMode: ref(true),
       autoRefreshWalkModePosLimit: ref(128),
@@ -486,8 +514,10 @@ export const useGlobalStore = defineStore(
       batchDownloadPackOnly: ref(false),
       magicSwitchTiktokView,
       showRandomImageInStartup,
+      showRecentInStartup,
       autoUpdateIndex: ref(true),
       fullscreenMenuBlockVisibility,
+      fullscreenMenuActionVisibility,
       // Organize jobs
       activeOrganizeJobs,
       showOrganizePanel,

@@ -1,10 +1,14 @@
 import base64
 from datetime import datetime, timedelta
 import io
+import json
+import ntpath
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import threading
+import time
 
 from scripts.iib.dir_cover_cache import get_top_4_media_info
 from scripts.iib.tool import (
@@ -39,6 +43,7 @@ from scripts.iib.tool import (
     get_file_info_by_path,
     get_data_file_path
 )
+from scripts.iib.timeline import tlog
 from fastapi import FastAPI, HTTPException, Header, Response
 from fastapi.staticfiles import StaticFiles
 import asyncio
@@ -48,6 +53,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from PIL import Image
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 import hashlib
 from contextlib import closing
 from scripts.iib.db.datamodel import (
@@ -64,10 +71,15 @@ from scripts.iib.db.datamodel import (
 )
 from scripts.iib.db.update_image_data import update_image_data, rebuild_image_index, add_image_data_single
 from scripts.iib.topic_cluster import mount_topic_cluster_routes
+from scripts.iib.image_groups import mount_image_groups_routes
 from scripts.iib.tag_graph import mount_tag_graph_routes
 from scripts.iib.organize_files import mount_organize_routes
+from scripts.iib.trend import mount_trend_routes
+from scripts.iib.index_worker import default_status, get_worker, init_worker
 from scripts.iib.logger import logger
 from scripts.iib.seq import seq
+from scripts.iib.thumb_cache import cache_path_for, ensure_thumbnail
+
 import urllib.parse
 from scripts.iib.fastapi_video import range_requests_response, close_video_file_reader
 from scripts.iib.parsers.index import parse_image_info
@@ -95,16 +107,60 @@ secret_key = os.getenv("IIB_SECRET_KEY")
 if secret_key:
     print("Secret key loaded successfully. ")
 
+
+class RequestTracker:
+    """极轻量的前台请求追踪：最近请求时间 + inflight 计数。
+
+    后台 worker 的 Governor 通过 ``recently_active()`` 判断是否需要额外让路，
+    因此这里只做两次加锁自增/自减，不写日志、不做任何 IO。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inflight = 0
+        self._last_request_at = 0.0
+
+    def begin(self) -> None:
+        with self._lock:
+            self._inflight += 1
+            self._last_request_at = time.monotonic()
+
+    def end(self) -> None:
+        with self._lock:
+            self._inflight = max(0, self._inflight - 1)
+            self._last_request_at = time.monotonic()
+
+    def recently_active(self, within_seconds: float = 1.0) -> bool:
+        with self._lock:
+            if self._inflight > 0:
+                return True
+            return (time.monotonic() - self._last_request_at) <= within_seconds
+
+
+request_tracker = RequestTracker()
+
 # AI 配置
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
 AI_MODEL = os.getenv("AI_MODEL", "gpt-4o-mini")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
 
+# Dedicated TwelveLabs key for the optional Marengo embedding backend, kept
+# separate from OPENAI_API_KEY so the OpenAI-compatible chat path (cluster
+# titles) and the Marengo embedding path can use different services without
+# clobbering each other. Falls back to the SDK's own var and then to
+# OPENAI_API_KEY for backward compatibility.
+TWELVELABS_API_KEY = (
+    os.getenv("TWELVELABS_API_KEY")
+    or os.getenv("TWELVE_LABS_API_KEY")
+    or OPENAI_API_KEY
+)
+
 print(f"AI Model: {AI_MODEL or 'Not configured'}")
 print(f"OpenAI Base URL: {OPENAI_BASE_URL}")
 print(f"OpenAI API Key: {'Configured' if OPENAI_API_KEY else 'Not configured'}")
 print(f"Embedding Model: {EMBEDDING_MODEL or 'Not configured'}")
+print(f"TwelveLabs API Key: {'Configured' if TWELVELABS_API_KEY else 'Not configured'}")
 
 WRITEABLE_PERMISSIONS = ["read-write", "write-only"]
 
@@ -112,6 +168,19 @@ is_api_writeable = not (os.getenv("IIB_ACCESS_CONTROL_PERMISSION")) or (
     os.getenv("IIB_ACCESS_CONTROL_PERMISSION") in WRITEABLE_PERMISSIONS
 )
 IIB_DEBUG=False
+
+_MAX_THUMBNAIL_DIMENSION = 4096
+
+
+def _parse_thumbnail_size(size: str):
+    try:
+        width, height = (int(value) for value in size.lower().split("x", 1))
+    except (AttributeError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid thumbnail size")
+
+    if not (0 < width <= _MAX_THUMBNAIL_DIMENSION and 0 < height <= _MAX_THUMBNAIL_DIMENSION):
+        raise HTTPException(status_code=400, detail="Invalid thumbnail size")
+    return width, height
 
 
 async def write_permission_required():
@@ -139,8 +208,58 @@ async def verify_secret(request: Request):
         raise HTTPException(status_code=401, detail={"type": "secret_verification_failed"})
 
 DEFAULT_BASE = "/infinite_image_browsing"
+_timeline_mem = {"first_request_logged": False}
+
+
+def _register_middleware(app: FastAPI, middleware_class, **options):
+    """Support WebUI's app_started callback as well as standalone startup."""
+    if app.middleware_stack is None:
+        app.add_middleware(middleware_class, **options)
+        return
+
+    # Gradio is already serving by the time WebUI calls us. Wrap its live stack
+    # rather than clearing/rebuilding it, which would recreate host middleware.
+    # Keep the declaration too, in case the host later rebuilds the stack.
+    middleware = Middleware(middleware_class, **options)
+    stack = middleware_class(app.middleware_stack, **options)
+    app.user_middleware.insert(0, middleware)
+    app.middleware_stack = stack
+
+
 def infinite_image_browsing_api(app: FastAPI, **kwargs):
-    backup_db_file(DataBase.get_db_file_path())
+    tlog("api_build_start")
+
+    # 极轻量的全量请求追踪中间件（始终启用）：只维护最近请求时间与 inflight 计数，
+    # 供后台 worker 的 Governor 在前台有操作时让路。不加日志、不做 IO。
+    async def track_requests(request: Request, call_next):
+        request_tracker.begin()
+        try:
+            return await call_next(request)
+        finally:
+            request_tracker.end()
+
+    _register_middleware(app, BaseHTTPMiddleware, dispatch=track_requests)
+
+    # 每天首次启动要整库备份（几百 MB）。同步执行会卡在 uvicorn 绑定端口之前，而桌面端
+    # webview 不会等后端就绪就发请求；即使放到后台线程，冷启动时也会和解压抢磁盘 I/O。
+    # 所以默认再延后 IIB_DB_FILE_BACKUP_DELAY 秒（默认 30s）执行，让启动阶段只做启动的事。
+    try:
+        backup_delay = float(os.environ.get("IIB_DB_FILE_BACKUP_DELAY", "30"))
+    except ValueError:
+        backup_delay = 30.0
+    db_file_path = DataBase.get_db_file_path()
+    if backup_delay > 0:
+        backup_timer = threading.Timer(backup_delay, backup_db_file, args=(db_file_path,))
+        backup_timer.daemon = True
+        backup_timer.start()
+    else:
+        threading.Thread(
+            target=backup_db_file,
+            args=(db_file_path,),
+            name="iib-db-backup",
+            daemon=True,
+        ).start()
+    tlog("backup_scheduled", delay=backup_delay, db=os.path.basename(db_file_path))
     api_base = kwargs.get("base") if isinstance(kwargs.get("base"), str) else DEFAULT_BASE
     fe_public_path = kwargs.get("fe_public_path") if isinstance(kwargs.get("fe_public_path"), str) else api_base
     cache_base_dir = get_cache_dir()
@@ -155,7 +274,6 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
             return JSONResponse(
                 status_code=500, content={"message": "Internal Server Error"}
             )
-        @app.middleware("http")
         async def log_requests(request: Request, call_next):
             path = request.url.path
             if (
@@ -164,6 +282,9 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                 and path.find("infinite_image_browsing/fe-static") == -1
             ):
                 logger.info(f"Received request: {request.method} {request.url}")
+                if not _timeline_mem["first_request_logged"]:
+                    _timeline_mem["first_request_logged"] = True
+                    tlog("first_request", method=request.method, path=path)
                 if request.query_params:
                     logger.debug(f"Query Params: {request.query_params}")
                 if request.path_params:
@@ -181,9 +302,11 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                     f"An exception occurred while processing {request.method} {request.url}: {exc}"
                 )
 
+        _register_middleware(app, BaseHTTPMiddleware, dispatch=log_requests)
     
     if kwargs.get("allow_cors"):
-        app.add_middleware(
+        _register_middleware(
+            app,
             CORSMiddleware,
             allow_origin_regex=r"^[\w./:-]+$",
             allow_methods=["*"],
@@ -266,21 +389,35 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         if not enable_access_control:
             return True
         try:
-            parent_paths = mem["all_scanned_paths"]
             path = to_abs_path(path)
-            for parent_path in parent_paths:
-                if len(path) <= len(parent_path):
-                    if parent_path.startswith(path):
-                        return True
-                else:
-                    if path.startswith(parent_path):
-                        return True
-        except:
+            for parent_path in mem["all_scanned_paths"]:
+                parent_path = os.path.realpath(parent_path)
+                # inside a scanned path, or one of its ancestors so the UI can
+                # navigate down to it; commonpath compares whole path components
+                if safe_commonpath([path, parent_path]) in (path, parent_path):
+                    return True
+        except Exception:
             pass
         return False
 
     def check_path_trust(path: str):
         if not is_path_trusted(path):
+            raise HTTPException(status_code=403)
+
+    def check_write_trust(path: str):
+        """
+        A path to write to or to change has to be inside a scanned path.
+        check_path_trust is not enough, it also accepts the parents of the
+        scanned paths. Both the path as given and its normpath are checked:
+        the endpoints work on either, and with a symlink in front of a ".."
+        they point to different places.
+        """
+        if not enable_access_control:
+            return
+        parents = [os.path.realpath(p) for p in mem["all_scanned_paths"]]
+        if not parents or not all(
+            is_path_under_parents(p, parents) for p in (path, os.path.normpath(path))
+        ):
             raise HTTPException(status_code=403)
 
     def filter_allowed_files(files: List[FileInfoDict]):
@@ -335,6 +472,24 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
     @app.post(f"{api_base}/app_fe_setting", dependencies=[Depends(verify_secret), Depends(write_permission_required)])
     async def app_fe_setting(req: AppFeSettingReq):
         conn = DataBase.get_conn()
+        if req.name == "background_maintenance":
+            from scripts.iib.maintenance_settings import normalize_settings, save_settings
+
+            try:
+                raw = json.loads(req.value) if isinstance(req.value, str) else {}
+            except (TypeError, ValueError):
+                raw = {}
+            if not isinstance(raw, dict):
+                raw = {}
+            saved = save_settings(conn, normalize_settings(raw))
+            worker = get_worker()
+            if worker is not None:
+                # reload_settings 在开关关闭时会 join 后台线程（最多 2s），
+                # 放到线程池里执行，避免阻塞事件循环。
+                from starlette.concurrency import run_in_threadpool
+
+                await run_in_threadpool(worker.reload_settings)
+            return {"ok": True, "background_maintenance": saved}
         GlobalSetting.save_setting(conn, req.name, req.value)
         # 如果更新的是自动标签规则，重新加载
         if req.name == "auto_tag_rules":
@@ -349,8 +504,18 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         conn = DataBase.get_conn()
         GlobalSetting.remove_setting(conn, req.name)
     
+    class TimelineReq(BaseModel):
+        events: List[dict] = []
+
+    @app.post(f"{api_base}/timeline", dependencies=[Depends(verify_secret)])
+    async def report_timeline(req: TimelineReq):
+        """前端启动时间线（页面开始加载 / 后端就绪 / 数据加载完成），写进日志便于分析冷启动。"""
+        for e in req.events:
+            tlog("fe_event", name=e.get("event"), ms=e.get("ms"))
+        return {"ok": True}
+
     @app.get(f"{api_base}/version", dependencies=[Depends(verify_secret)])
-    async def get_version():
+    def get_version():
         import sys
         import platform
 
@@ -401,10 +566,13 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def delete_files(req: DeleteFilesReq):
+        # Check all paths before deleting anything.
+        for path in req.file_paths:
+            check_write_trust(path)
+
         conn = DataBase.get_conn()
 
         for path in req.file_paths:
-            check_path_trust(path)
             try:
                 if os.path.isdir(path):
                     if len(os.listdir(path)):
@@ -419,9 +587,17 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                     close_video_file_reader(path)
                     txt_path = get_img_geninfo_txt_path(path)
 
-                    os.remove(path)
-                    if txt_path:
-                        os.remove(txt_path)
+                    # A file that is already gone (deleted in another tab or
+                    # outside iib) counts as deleted: clean up its entry below
+                    # and go on with the other files. This also covers a .txt
+                    # selected along with its image, or a .txt itself, where
+                    # txt_path is the file itself.
+                    for p in (path, txt_path):
+                        if p:
+                            try:
+                                os.remove(p)
+                            except FileNotFoundError:
+                                logger.info("delete file: %s is already gone", p)
 
                     img = DbImg.get(conn, os.path.normpath(path))
                     if img:
@@ -448,9 +624,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def create_folders(req: CreateFoldersReq):
-        if enable_access_control:
-            if not is_path_under_parents(req.dest_folder):
-                raise HTTPException(status_code=403)
+        check_write_trust(req.dest_folder)
         os.makedirs(req.dest_folder, exist_ok=True)
 
     class MoveFilesReq(BaseModel):
@@ -464,14 +638,52 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def copy_files(req: MoveFilesReq):
+        check_write_trust(req.dest)
+        # Check all sources before changing anything: a 403 in the loop below
+        # would stop the request after some files were already handled.
+        for path in req.file_paths:
+            check_write_trust(path)
+        if req.create_dest_folder:
+            os.makedirs(req.dest, exist_ok=True)
+        elif not os.path.isdir(req.dest):
+            error_msg = (
+                f"Destination folder {req.dest} does not exist."
+                if locale == "en"
+                else f"目标文件夹 {req.dest} 不存在。"
+            )
+            raise HTTPException(400, detail=error_msg)
+
         errors = []
+        # Source files already copied by this request. A .txt is copied along
+        # with its image, images with the same stem share one, and it may also
+        # be selected itself: copy it only once.
+        copied = set()
         for path in req.file_paths:
             try:
-                check_path_trust(path)
-                shutil.copy(path, req.dest)
+                path = os.path.normpath(path)
+                if path in copied:
+                    continue
+                dest_path = os.path.join(req.dest, os.path.basename(path))
                 txt_path = get_img_geninfo_txt_path(path)
+                if txt_path == path or txt_path in copied:
+                    txt_path = None
+                dest_txt = (
+                    os.path.join(req.dest, os.path.basename(txt_path))
+                    if txt_path
+                    else None
+                )
+                # Never overwrite an existing file.
+                taken = next(
+                    (t for t in (dest_path, dest_txt) if t and os.path.lexists(t)),
+                    None,
+                )
+                if taken:
+                    raise FileExistsError(f"{taken} already exists")
+                shutil.copy(path, dest_path)
+                copied.add(path)
                 if txt_path:
-                    shutil.copy(txt_path, req.dest)
+                    shutil.copy(txt_path, dest_txt)
+                    copied.add(txt_path)
             except OSError as e:
                 error_msg = (
                     f"Error copying file {path} to {req.dest}: {e}"
@@ -489,6 +701,11 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def move_files(req: MoveFilesReq):
+        check_write_trust(req.dest)
+        # Check all sources before changing anything: a 403 in the loop below
+        # would stop the request after some files were already handled.
+        for path in req.file_paths:
+            check_write_trust(path)
         if req.create_dest_folder:
             os.makedirs(req.dest, exist_ok=True)
         elif not os.path.isdir(req.dest):
@@ -501,12 +718,16 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
 
         conn = DataBase.get_conn()        
         errors = []
+        # .txt files already moved along with their image by this request.
+        # A .txt may also be selected itself: don't move or report it again.
+        moved_txts = set()
 
         def move_file_with_geninfo(path: str, dest: str):
             path = os.path.normpath(path)
             txt_path = get_img_geninfo_txt_path(path)
             if txt_path:
                 shutil.move(txt_path, dest)
+                moved_txts.add(txt_path)
             img = DbImg.get(conn, path)
             new_path = os.path.normpath(os.path.join(dest, os.path.basename(path)))
             if img:
@@ -515,11 +736,25 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
 
         for path in req.file_paths:
             try:
-                check_path_trust(path)
                 path = os.path.normpath(path)
+                if path in moved_txts:
+                    continue
                 base_dir = os.path.dirname(path)
                 files = list(os.walk(path))
                 is_dir = os.path.isdir(path)
+                # Check the targets of the file and its .txt before moving
+                # anything. The .txt is moved after the file, so a taken .txt
+                # name would leave the file in dest and its db row at the old
+                # path. A folder's .txt files move along with the folder.
+                targets = [os.path.join(req.dest, os.path.basename(path))]
+                txt_path = None if is_dir else get_img_geninfo_txt_path(path)
+                if txt_path:
+                    targets.append(
+                        os.path.join(req.dest, os.path.basename(txt_path))
+                    )
+                taken = next((t for t in targets if os.path.lexists(t)), None)
+                if taken:
+                    raise FileExistsError(f"{taken} already exists")
                 shutil.move(path, req.dest)
                 if is_dir:
                     for root, _, files in files:
@@ -548,7 +783,9 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         return {"errors": errors}
 
     @app.get(api_base + "/files", dependencies=[Depends(verify_secret)])
-    async def get_target_folder_files(folder_path: str):
+    def get_target_folder_files(folder_path: str):
+        # 注意：这里刻意用同步 def（FastAPI 会放到线程池执行），避免大目录扫描
+        # 阻塞事件循环、拖慢同进程的缩略图等并发请求。
         files: List[FileInfoDict] = []
         try:
             if is_win and folder_path == "/":
@@ -561,43 +798,52 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                     return {"files": []}
                 folder_path = to_abs_path(folder_path)
                 check_path_trust(folder_path)
-                folder_listing: List[os.DirEntry] = os.scandir(folder_path)
                 is_under_scanned_path = is_path_under_parents(folder_path)
-                for item in folder_listing:
-                    if not os.path.exists(item.path):
-                        continue
-                    fullpath = os.path.normpath(item.path)
-                    name = os.path.basename(item.path)
-                    stat = item.stat()
-                    date = get_formatted_date(stat.st_mtime)
-                    created_time = get_created_date_by_stat(stat)
-                    if item.is_file():
-                        bytes = stat.st_size
-                        size = human_readable_size(bytes)
-                        files.append(
-                            {
-                                "type": "file",
-                                "date": date,
-                                "size": size,
-                                "name": name,
-                                "bytes": bytes,
-                                "created_time": created_time,
-                                "fullpath": fullpath,
-                                "is_under_scanned_path": is_under_scanned_path,
-                            }
-                        )
-                    elif item.is_dir():
-                        files.append(
-                            {
-                                "type": "dir",
-                                "date": date,
-                                "created_time": created_time,
-                                "size": "-",
-                                "name": name,
-                                "is_under_scanned_path": is_under_scanned_path,
-                                "fullpath": fullpath,
-                            }
-                        )
+                # scandir 一次批量枚举就把每个条目的名字/大小/时间读回来了，
+                # DirEntry 的 stat()/is_file()/is_dir() 在 Windows 上直接复用这份数据，
+                # 不额外发系统调用。旧实现对每个文件调一次 os.path.exists()，等于把
+                # "1 次目录枚举" 退化成 "N 次完整 stat"（Windows 上单次 ~70us，
+                # 7000 个文件的目录白花 ~0.5s），这里改成复用 DirEntry + OSError 兜底。
+                with os.scandir(folder_path) as folder_listing:
+                    for item in folder_listing:
+                        try:
+                            stat = item.stat()
+                            is_file = item.is_file()
+                            is_dir = item.is_dir()
+                        except OSError:
+                            # 迭代期间被删除/不可访问：跳过，与原 os.path.exists() 判断等价
+                            continue
+                        fullpath = os.path.normpath(item.path)
+                        name = item.name
+                        date = get_formatted_date(stat.st_mtime)
+                        created_time = get_created_date_by_stat(stat)
+                        if is_file:
+                            bytes = stat.st_size
+                            size = human_readable_size(bytes)
+                            files.append(
+                                {
+                                    "type": "file",
+                                    "date": date,
+                                    "size": size,
+                                    "name": name,
+                                    "bytes": bytes,
+                                    "created_time": created_time,
+                                    "fullpath": fullpath,
+                                    "is_under_scanned_path": is_under_scanned_path,
+                                }
+                            )
+                        elif is_dir:
+                            files.append(
+                                {
+                                    "type": "dir",
+                                    "date": date,
+                                    "created_time": created_time,
+                                    "size": "-",
+                                    "name": name,
+                                    "is_under_scanned_path": is_under_scanned_path,
+                                    "fullpath": fullpath,
+                                }
+                            )
         except Exception as e:
             # logger.error(e)
             raise HTTPException(status_code=400, detail=str(e))
@@ -614,22 +860,27 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         return res
 
     @app.get(api_base + "/image-thumbnail", dependencies=[Depends(verify_secret)])
-    async def thumbnail(path: str, t: str, size: str = "256x256"):
+    def thumbnail(path: str, t: str, size: str = "256x256"):
         check_path_trust(path)
         if not cache_base_dir:
             return
+        width, height = _parse_thumbnail_size(size)
+        size = f"{width}x{height}"
         # 生成缓存文件的路径
         hash_dir = hashlib.md5((path + t).encode("utf-8")).hexdigest()
         hash = hash_dir + size
-        cache_dir = os.path.join(cache_base_dir, "iib_cache", hash_dir)
-        cache_path = os.path.join(cache_dir, f"{size}.webp")
+        cache_path = cache_path_for(path, t, size)
+        cache_headers = {
+            "Cache-Control": "public, max-age=31536000, immutable",
+            "ETag": hash,
+        }
 
         # 如果缓存文件存在，则直接返回该文件
         if os.path.exists(cache_path):
             return FileResponse(
                 cache_path,
                 media_type="image/webp",
-                headers={"Cache-Control": "max-age=31536000", "ETag": hash},
+                headers=cache_headers,
             )
 
                 
@@ -638,23 +889,18 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
             return FileResponse(
                 path,
                 media_type="image/" + path.split(".")[-1],
-                headers={"Cache-Control": "max-age=31536000", "ETag": hash},
+                headers=cache_headers,
             )
         
 
         # 如果缓存文件不存在，则生成缩略图并保存
-        with Image.open(path) as img:
-            w, h = size.split("x")
-            img.thumbnail((int(w), int(h)))
-            os.makedirs(cache_dir, exist_ok=True)
-            img.save(cache_path, "webp")
-            # print(f"Image cache generated: {path}")
+        ensure_thumbnail(path, cache_path, width, height)
 
         # 返回缓存文件
         return FileResponse(
             cache_path,
             media_type="image/webp",
-            headers={"Cache-Control": "max-age=31536000", "ETag": hash},
+            headers=cache_headers,
         )
 
     @app.get(api_base + "/img/{filename}", dependencies=[Depends(verify_secret)])
@@ -851,6 +1097,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
     @app.get(api_base + "/image_geninfo", dependencies=[Depends(verify_secret)])
     async def image_geninfo(path: str):
         from scripts.iib.db.update_image_data import get_exif_data
+        check_path_trust(path)
         conn = DataBase.get_conn()
         try:
             img = DbImg.get(conn, path)
@@ -887,6 +1134,9 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         res = {}
         conn = DataBase.get_conn()
         for path in req.paths:
+            if not is_path_trusted(path):
+                res[path] = ""
+                continue
             try:
                 img = DbImg.get(conn, path)
                 if img:
@@ -901,6 +1151,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
 
     @app.get(api_base + "/image_exif", dependencies=[Depends(verify_secret)])
     async def image_exif(path: str):
+        check_path_trust(path)
         try:
             if get_video_type(path):
                 return {}
@@ -928,6 +1179,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
     @app.post(api_base + "/update_exif", dependencies=[Depends(verify_secret), Depends(write_permission_required)])
     async def update_exif(req: UpdateExifReq):
         """更新图片/视频的 exif 信息"""
+        check_write_trust(req.path)
         conn = DataBase.get_conn()
         try:
             img = DbImg.get(conn, req.path)
@@ -970,10 +1222,15 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                 return Response(content=content, media_type="text/html")
         return FileResponse(index_html_path)
     
-    static_dir = get_data_file_path("vue/dist") if is_exe_ver else f"{cwd}/vue/dist" 
+    static_dir = get_data_file_path("vue/dist") if is_exe_ver else f"{cwd}/vue/dist"
+    static_dir_abs = os.path.realpath(static_dir)
     @app.get(api_base + "/fe-static/{file_path:path}")
     async def serve_static_file(file_path: str):
-        file_full_path = f"{static_dir}/{file_path}"
+        # Contain the request within the static dir (CWE-22): the raw "{file_path:path}"
+        # value is not normalized by the router, so "../" segments would otherwise escape it.
+        file_full_path = os.path.realpath(f"{static_dir}/{file_path}")
+        if not file_full_path.startswith(static_dir_abs + os.sep):
+            raise HTTPException(status_code=404, detail="File not found")
         if file_path.endswith(".js"):
             with open(file_full_path, "r", encoding="utf-8") as file:
                 content = file.read().replace(DEFAULT_BASE, fe_public_path)
@@ -998,7 +1255,11 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         # This API endpoint is mainly used as a sidecar in Tauri applications to shut down the application
         if not kwargs.get("enable_shutdown"):
             raise HTTPException(status_code=403, detail="Shutdown is disabled.")
-        os.kill(os.getpid(), 9)
+        server = getattr(app.state, "iib_server", None)
+        if server is None:  # An externally hosted app explicitly enabled the shutdown API.
+            os.kill(os.getpid(), 9)
+        else:
+            server.should_exit = True
         return {"message": "Application is shutting down."}
 
 
@@ -1058,7 +1319,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         1. dry_run=True: Scan and check for filename conflicts
         2. dry_run=False: Actually move the files
         """
-        check_path_trust(req.folder_path)
+        check_write_trust(req.folder_path)
         folder_path = os.path.normpath(req.folder_path)
 
         if not os.path.isdir(folder_path):
@@ -1075,12 +1336,26 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                     full_path = os.path.join(root, f)
                     all_files.append((full_path, f))
 
-        # Check for filename conflicts
+        # Check for filename conflicts. The generation-info .txt files move
+        # along with the images, so their names count as well. Images with
+        # the same stem in one folder share a single .txt, count it once.
         filename_count = {}
-        for _, filename in all_files:
+        txt_srcs = set()
+        for full_path, filename in all_files:
             filename_count[filename] = filename_count.get(filename, 0) + 1
+            txt_path = get_img_geninfo_txt_path(full_path)
+            if txt_path and txt_path not in txt_srcs:
+                txt_srcs.add(txt_path)
+                txt_name = os.path.basename(txt_path)
+                filename_count[txt_name] = filename_count.get(txt_name, 0) + 1
 
-        conflicts = [name for name, count in filename_count.items() if count > 1]
+        # A name is a conflict if it is used more than once or already exists
+        # in the folder itself.
+        conflicts = [
+            name
+            for name, count in filename_count.items()
+            if count > 1 or os.path.lexists(os.path.join(folder_path, name))
+        ]
 
         if req.dry_run:
             return FlattenFolderResp(
@@ -1105,6 +1380,20 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
             try:
                 dest_path = os.path.join(folder_path, filename)
 
+                # Never overwrite. The check above can miss files that appear
+                # while moving, and names in different subfolders that differ
+                # only in case on case-insensitive file systems.
+                txt_src = get_img_geninfo_txt_path(full_path)
+                targets = [dest_path]
+                if txt_src:
+                    targets.append(
+                        os.path.join(folder_path, os.path.basename(txt_src))
+                    )
+                taken = next((t for t in targets if os.path.lexists(t)), None)
+                if taken:
+                    errors.append(f"{full_path}: {taken} already exists")
+                    continue
+
                 # Move the file
                 shutil.move(full_path, dest_path)
 
@@ -1112,6 +1401,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                 img = DbImg.get(conn, full_path)
                 if img:
                     img.update_path(conn, dest_path, force=True)
+                    conn.commit()
 
                 # Move associated txt file if exists
                 txt_path = get_img_geninfo_txt_path(full_path)
@@ -1121,6 +1411,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
 
                 moved_count += 1
             except Exception as e:
+                conn.rollback()
                 errors.append(f"{full_path}: {str(e)}")
 
         # Clean up empty directories
@@ -1149,17 +1440,82 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
             check_path_trust(path)
         res = {}
         for path in req.paths:
-            res[path] = get_top_4_media_info(path)
+            try:
+                res[path] = get_top_4_media_info(path)
+            except OSError:  # e.g. the folder is gone since the list was loaded
+                res[path] = []
         return res
 
     db_api_base = api_base + "/db"
+
+    class ImportUserDataReq(BaseModel):
+        data: dict
+        mode: str = "merge"
+        dry_run: bool = False
+
+    @app.get(db_api_base + "/export_user_data", dependencies=[Depends(verify_secret)])
+    async def export_user_data():
+        """导出用户数据（收藏/标签/扫描路径/设置/手改 prompt），不含图片索引与 AI 向量。"""
+        from starlette.concurrency import run_in_threadpool
+        from scripts.iib.userdata import export_user_data as _export
+
+        try:
+            return await run_in_threadpool(lambda: _export(DataBase.get_conn()))
+        except Exception as e:
+            logger.error("export_user_data failed: %s", e, stack_info=True)
+            raise HTTPException(status_code=500, detail=f"export failed: {e}")
+
+    @app.post(
+        db_api_base + "/import_user_data",
+        dependencies=[Depends(verify_secret), Depends(write_permission_required)],
+    )
+    async def import_user_data(req: ImportUserDataReq):
+        """合并导入用户数据；dry_run=true 时只回传统计、不写库。"""
+        from starlette.concurrency import run_in_threadpool
+        from scripts.iib.userdata import import_user_data as _import
+        from scripts.iib.userdata import UserDataError
+
+        def extra_path_allowed(path: str) -> bool:
+            try:
+                check_write_trust(path)
+                return True
+            except HTTPException:
+                return False
+
+        def _run():
+            return _import(
+                DataBase.get_conn(),
+                req.data,
+                mode=req.mode,
+                dry_run=req.dry_run,
+                extra_path_allowed=extra_path_allowed if enable_access_control else None,
+            )
+
+        try:
+            return await run_in_threadpool(_run)
+        except UserDataError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            logger.error("import_user_data failed: %s", e, stack_info=True)
+            raise HTTPException(status_code=500, detail=f"import failed: {e}")
+
+    def get_expired_dirs_cached() -> List[str]:
+        """过期目录：优先用 worker 的 15s 缓存（避免每次 1w+ 目录全量 stat）。"""
+        worker = get_worker()
+        if worker is not None:
+            try:
+                return worker.cached_expired_dirs()
+            except Exception as e:
+                logger.warning("worker.cached_expired_dirs failed, fallback: %s", e)
+        conn = DataBase.get_conn()
+        return Folder.get_expired_dirs(conn)
 
     @app.get(db_api_base + "/basic_info", dependencies=[Depends(verify_secret)])
     async def get_db_basic_info():
         conn = DataBase.get_conn()
         img_count = DbImg.count(conn)
         tags = Tag.get_all(conn)
-        expired_dirs = Folder.get_expired_dirs(conn)
+        expired_dirs = get_expired_dirs_cached()
         return {
             "img_count": img_count,
             "tags": tags,
@@ -1178,32 +1534,55 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
 
     @app.get(db_api_base + "/expired_dirs", dependencies=[Depends(verify_secret)])
     async def get_db_expired():
-        conn = DataBase.get_conn()
-        expired_dirs = Folder.get_expired_dirs(conn)
+        expired_dirs = get_expired_dirs_cached()
         return {
             "expired": len(expired_dirs) != 0,
             "expired_dirs": expired_dirs,
         }
 
+    @app.get(db_api_base + "/index/status", dependencies=[Depends(verify_secret)])
+    async def get_index_status():
+        worker = get_worker()
+        if worker is None:
+            return default_status()
+        return worker.status()
+
+    @app.post(
+        db_api_base + "/index/run",
+        dependencies=[Depends(verify_secret), Depends(write_permission_required)],
+    )
+    async def run_index_now():
+        worker = get_worker()
+        if worker is None or not worker.trigger_now():
+            return {"ok": False, "reason": "disabled"}
+        return {"ok": True, "status": worker.status()}
+
     @app.post(
         db_api_base + "/update_image_data",
         dependencies=[Depends(verify_secret)],
     )
-    async def update_image_db_data():
-        try:
-            DataBase._initing = True
-            conn = DataBase.get_conn()
-            img_count = DbImg.count(conn)
-            update_extra_paths(conn)
-            dirs = (
-                get_img_search_dirs()
-                if img_count == 0
-                else Folder.get_expired_dirs(conn)
-            ) + mem["extra_paths"]
+    def update_image_db_data():
+        # 普通 def：FastAPI 会放到线程池执行，不会阻塞事件循环。worker 的
+        # run_blocking() 与后台扫描通过 scan_lock 互斥；返回体保持为空以兼容旧前端。
+        worker = get_worker()
+        if worker is not None:
+            try:
+                update_extra_paths(DataBase.get_conn())
+            except Exception as e:
+                logger.warning("refresh extra paths before index update failed: %s", e)
+            worker.run_blocking()
+            return
 
-            update_image_data(dirs)
-        finally:
-            DataBase._initing = False
+        # 兜底：worker 未初始化（例如只读 API 场景），保持旧行为。
+        conn = DataBase.get_conn()
+        img_count = DbImg.count(conn)
+        update_extra_paths(conn)
+        dirs = (
+            get_img_search_dirs()
+            if img_count == 0
+            else Folder.get_expired_dirs(conn)
+        ) + mem["extra_paths"]
+        update_image_data(dirs)
 
     class SearchBySubstrReq(BaseModel):
         surstr: str
@@ -1213,6 +1592,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         size: Optional[int] = 200
         path_only: Optional[bool] = False
         media_type: Optional[str] = None  # "all", "image", "video"
+        and_tags: Optional[List[int]] = []  # 同时含有全部所选标签
 
     @app.post(db_api_base + "/search_by_substr", dependencies=[Depends(verify_secret)])
     async def search_by_substr(req: SearchBySubstrReq):
@@ -1230,7 +1610,8 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
             regexp=req.regexp,
             folder_paths=folder_paths,
             path_only=req.path_only,
-            media_type=req.media_type
+            media_type=req.media_type,
+            and_tags=req.and_tags
         )
         return {
             "files": filter_allowed_files([x.to_file_info() for x in imgs]),
@@ -1421,35 +1802,43 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def rename_file(req: RenameFileReq):
+        check_write_trust(req.path)
+        name = req.name
+        # Accept a single filename on every host, including for Windows clients.
+        if not name or name in (".", "..") or ntpath.basename(name) != name:
+            raise HTTPException(status_code=400, detail="Invalid file name")
         conn = DataBase.get_conn()
         try:
             # Normalize the paths
 
             path = os.path.normpath(req.path)
-            new_path = os.path.join(os.path.dirname(path), req.name)
+            new_path = os.path.join(os.path.dirname(path), name)
 
             # Check if the file exists
             if not os.path.exists(path):
                 raise HTTPException(status_code=404, detail="File not found")
 
             # Check if a file with the new name already exists
-            if os.path.exists(new_path):
+            if os.path.lexists(new_path):
                 raise HTTPException(status_code=400, detail="A file with the new name already exists")
             close_video_file_reader(path)
-            img = DbImg.get(conn, path)
-            if img:
-                img.update_path(conn, new_path)
-                conn.commit()
 
             # Perform the file rename operation
             os.rename(path, new_path)
 
+            img = DbImg.get(conn, path)
+            if img:
+                img.update_path(conn, new_path, force=True)
+                conn.commit()
 
             return {"detail": "File renamed successfully", "new_path": new_path}
 
+        except HTTPException:
+            raise
         except PermissionError:
             raise HTTPException(status_code=403, detail="Permission denied")
         except Exception as e:
+            conn.rollback()
             raise HTTPException(status_code=500, detail=str(e))
 
     class RemoveCustomTagReq(BaseModel):
@@ -1485,8 +1874,18 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         write_permission_required=write_permission_required,
         openai_base_url=OPENAI_BASE_URL,
         openai_api_key=OPENAI_API_KEY,
+        twelvelabs_api_key=TWELVELABS_API_KEY,
         embedding_model=EMBEDDING_MODEL,
         ai_model=AI_MODEL,
+    )
+
+    # ===== Image groups (duplicates by image hash, variants by metadata) =====
+    mount_image_groups_routes(
+        app=app,
+        db_api_base=db_api_base,
+        verify_secret=verify_secret,
+        write_permission_required=write_permission_required,
+        is_path_trusted=is_path_trusted if enable_access_control else None,
     )
 
     # ===== Tag 关系图 =====
@@ -1506,8 +1905,16 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         db_api_base=db_api_base,
         verify_secret=verify_secret,
         write_permission_required=write_permission_required,
+        check_write_trust=check_write_trust,
         start_cluster_job_func=topic_cluster_funcs["start_cluster_job"],
         get_cluster_job_status_func=topic_cluster_funcs["get_cluster_job_status"],
+    )
+
+    # ===== Trend / Contribution =====
+    mount_trend_routes(
+        app=app,
+        db_api_base=db_api_base,
+        verify_secret=verify_secret,
     )
 
 
@@ -1520,9 +1927,7 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         dependencies=[Depends(verify_secret), Depends(write_permission_required)],
     )
     async def create_extra_path(extra_path: ExtraPathModel):
-        if enable_access_control:
-            if not is_path_under_parents(extra_path.path):
-                raise HTTPException(status_code=403)
+        check_write_trust(extra_path.path)
         conn = DataBase.get_conn()
         path = ExtraPath.get_target_path(conn, extra_path.path)
         if path:
@@ -1591,7 +1996,16 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
     )
     async def rebuild_index():
         update_extra_paths(conn = DataBase.get_conn())
-        rebuild_image_index(search_dirs = get_img_search_dirs() + mem["extra_paths"])
+        worker = get_worker()
+        # 重建索引与后台增量扫描互斥（可选优化，避免两边同时写库）
+        if worker is not None:
+            worker.pause("rebuild")
+        try:
+            rebuild_image_index(search_dirs = get_img_search_dirs() + mem["extra_paths"])
+        finally:
+            if worker is not None:
+                worker.invalidate_expired_cache()
+                worker.resume("rebuild")
 
 
     # AI 相关路由
@@ -1637,4 +2051,22 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
         except requests.RequestException as e:
             logger.error(f"AI API request failed: {e}")
             raise HTTPException(status_code=500, detail=f"AI API request failed: {str(e)}")
+
+
+    # ========== 后台静默维护 worker ==========
+    # 必须在所有路由注册完之后初始化：worker 线程会复用 api 的扫描目录回调，
+    # 并且要能安全地回读 DB 里的 background_maintenance 设置。
+    def _maintenance_scan_dirs() -> List[str]:
+        try:
+            return (
+                get_img_search_dirs()
+                + mem["extra_paths"]
+                + (kwargs.get("extra_paths_cli") or [])
+            )
+        except Exception as e:
+            logger.error("resolve scan dirs for maintenance worker failed: %s", e)
+            return []
+
+    init_worker(_maintenance_scan_dirs)
+    tlog("maintenance_worker_ready")
 

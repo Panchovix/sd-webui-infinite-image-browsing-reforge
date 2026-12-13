@@ -5,6 +5,7 @@ import os
 import platform
 import re
 import struct
+import time
 import tempfile
 import subprocess
 from typing import Dict, List, Optional, Any
@@ -14,7 +15,10 @@ import piexif.helper
 import zipfile
 from PIL import Image
 import shutil
+import sqlite3
 import requests
+
+from scripts.iib.timeline import tlog
 # import magic
 
 sd_img_dirs = [
@@ -80,6 +84,31 @@ except Exception as e:
 
 
 
+def snapshot_db_file(src_path, dst_path):
+    """用 sqlite 的在线备份接口做一致性快照，成功返回 True。
+
+    备份现在跑在后台线程里（服务已经可以读写数据库），直接复制文件在并发写入时
+    可能拿到损坏的备份，所以优先走 sqlite3 的 backup 接口；失败时由调用方回退到复制文件。
+    """
+    src_conn = None
+    dst_conn = None
+    try:
+        src_conn = sqlite3.connect(src_path)
+        dst_conn = sqlite3.connect(dst_path)
+        src_conn.backup(dst_conn)
+        return True
+    except Exception as e:
+        print(f"failed to snapshot db file: {e}")
+        return False
+    finally:
+        for conn in (dst_conn, src_conn):
+            try:
+                if conn is not None:
+                    conn.close()
+            except Exception:
+                pass
+
+
 def backup_db_file(db_file_path):
 
     if not os.path.exists(db_file_path):
@@ -101,13 +130,30 @@ def backup_db_file(db_file_path):
             backup_date = datetime.strptime(match.group(1), '%Y-%m-%d').date()
             if backup_date == current_date:
                 print(f"\033[93mIIB Database backup already exists for today ({current_date}). Skipping backup.\033[0m")
+                tlog("backup_skip", reason="already_exists_today")
                 return
 
     current_time = datetime.now()
     timestamp = current_time.strftime('%Y-%m-%d %H-%M-%S')
     backup_filename = f"iib.db_{timestamp}"
     backup_filepath = os.path.join(backup_folder, backup_filename)
-    shutil.copy2(db_file_path, backup_filepath)
+    backup_started_at = time.time()
+    tlog("backup_begin", size_mb=round(os.path.getsize(db_file_path) / 1024 / 1024, 1))
+    if not snapshot_db_file(db_file_path, backup_filepath):
+        # 回退：直接复制文件（sqlite 接口不可用时）
+        try:
+            if os.path.exists(backup_filepath):
+                os.remove(backup_filepath)
+            shutil.copy2(db_file_path, backup_filepath)
+        except Exception as e:
+            print(f"failed to backup db file: {e}")
+            # 别把半成品当成"今天已经备份过"留在这里
+            try:
+                if os.path.exists(backup_filepath):
+                    os.remove(backup_filepath)
+            except Exception:
+                pass
+            return
     backup_files = os.listdir(backup_folder)
     pattern = r"iib\.db_(\d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2})"
     backup_files_with_time = [(f, re.search(pattern, f).group(1)) for f in backup_files if re.search(pattern, f)]
@@ -119,6 +165,7 @@ def backup_db_file(db_file_path):
             file_to_remove = os.path.join(backup_folder, sorted_backup_files[i][0])
             os.remove(file_to_remove)
 
+    tlog("backup_end", seconds=round(time.time() - backup_started_at, 2), file=backup_filename)
     print(f"\033[92mIIB Database file has been successfully backed up to the backup folder.\033[0m")
 
 def get_sd_webui_conf(**kwargs):
@@ -172,7 +219,7 @@ def normalize_paths(paths: List[str], base = cwd):
 def to_abs_path(path):
     if not os.path.isabs(path):
         path = os.path.join(os.getcwd(), path)
-    return os.path.normpath(path)
+    return os.path.realpath(path)
 
 
 def get_valid_img_dirs(
@@ -462,310 +509,6 @@ def get_img_geninfo_txt_path(path: str):
     txt_path = re.sub(r"\.\w+$", ".txt", path)
     if os.path.exists(txt_path):
         return txt_path
-
-def is_img_created_by_comfyui(img: Image):
-    if img.format == "PNG":
-        prompt = img.info.get('prompt') or img.info.get('parameters')
-        return prompt and (img.info.get('workflow') or ("class_type" in prompt)) # ermanitu
-    elif img.format == "WEBP" or img.format == "JPEG":
-        exif = img.info.get("exif")
-        split = [x.decode("utf-8", errors="ignore") for x in exif.split(b"\x00")]
-        workflow_str = find(split, lambda x: x.lower().startswith("workflow:"))
-        prompt_str = find(split, lambda x: x.lower().startswith("prompt:"))
-        if workflow_str and prompt_str:
-            workflow = json.loads(workflow_str.split(":", 1)[1])
-            prompt = json.loads(prompt_str.split(":", 1)[1])
-            return (
-                workflow
-                and prompt
-                and any("class_type" in x.keys() for x in prompt.values())
-            )
-        # Fallback: non-standard EXIF (e.g. UserComment in IFD0 with type BYTE)
-        # where null-byte split produces single chars instead of meaningful entries
-        raw = _extract_usercomment_from_raw_exif(exif)
-        if raw:
-            try:
-                decoded = raw.decode("utf-16", errors="ignore").strip('\x00')
-            except Exception:
-                decoded = raw.decode("utf-8", errors="ignore").strip('\x00')
-            if decoded:
-                wf = find([decoded], lambda x: x.lower().startswith("workflow:"))
-                pt = find([decoded], lambda x: x.lower().startswith("prompt:"))
-                if wf and pt:
-                    try:
-                        workflow = json.loads(wf.split(":", 1)[1])
-                        prompt = json.loads(pt.split(":", 1)[1])
-                        return workflow and prompt and any(
-                            "class_type" in x.keys() for x in prompt.values()
-                        )
-                    except Exception:
-                        pass
-        return False
-    else:
-        return False  # unsupported format
-
-def is_img_created_by_comfyui_with_webui_gen_info(img: Image):
-    return is_img_created_by_comfyui(img) and img.info.get('parameters')
-
-
-
-def extract_comfyui_prompt_with_wildcard_support(data: Dict, KSampler_entry: Dict):
-    """
-    Enhanced prompt extraction for workflows using ImpactWildcardProcessor.
-
-    This function handles:
-    - populated_text over wildcard_text
-    - Recursive resolution of upstream prompt nodes
-    - Intermediate conditioning nodes such as FluxGuidance
-
-    Returns:
-        tuple of (positive_prompt, negative_prompt)
-    """
-
-    def get_node(node_id):
-        return data.get(str(node_id)) or data.get(node_id)
-
-    def normalize_text(value):
-        if not isinstance(value, str):
-            return None
-        return value.strip()
-
-    def extract_direct_text(node):
-        if not isinstance(node, dict):
-            return None, False
-
-        class_type = node.get("class_type", "")
-        inputs = node.get("inputs", {}) or {}
-
-        if class_type == "ImpactWildcardProcessor":
-            populated = normalize_text(inputs.get("populated_text"))
-            return (populated or ""), True
-
-        if "CLIPTextEncode" in class_type:
-            for key in ("text", "t5xxl"):
-                if key in inputs:
-                    value = inputs.get(key)
-                    if isinstance(value, str):
-                        return value.strip(), True
-                    if isinstance(value, list) and len(value) >= 1:
-                        return None, False
-                    return "", True
-
-        for key in ("text", "t5xxl", "prompt", "string", "value"):
-            if key in inputs and isinstance(inputs.get(key), str):
-                return inputs.get(key).strip(), True
-
-        return None, False
-
-    def resolve_text_from_ref(ref, visited=None):
-        if visited is None:
-            visited = set()
-
-        node_id = ref[0] if isinstance(ref, list) and len(ref) >= 1 else ref
-        node_key = str(node_id)
-        if not node_key or node_key in visited:
-            return ""
-        visited.add(node_key)
-
-        node = get_node(node_id)
-        if not isinstance(node, dict):
-            return ""
-
-        direct_text, is_terminal = extract_direct_text(node)
-        if direct_text is not None:
-            return direct_text
-        if is_terminal:
-            return ""
-
-        inputs = node.get("inputs", {}) or {}
-        class_type = node.get("class_type", "")
-
-        if class_type == "FluxGuidance":
-            conditioning = inputs.get("conditioning")
-            if isinstance(conditioning, list) and len(conditioning) >= 1:
-                return resolve_text_from_ref(conditioning, visited)
-            return ""
-
-        for key in ("text", "t5xxl", "conditioning", "positive", "negative", "prompt", "string", "value"):
-            value = inputs.get(key)
-            if isinstance(value, list) and len(value) >= 1:
-                resolved = resolve_text_from_ref(value, visited)
-                if resolved or resolved == "":
-                    return resolved
-
-        return ""
-
-    try:
-        positive_ref = KSampler_entry.get("positive")
-        negative_ref = KSampler_entry.get("negative")
-
-        positive_prompt = resolve_text_from_ref(positive_ref) if positive_ref else ""
-        negative_prompt = resolve_text_from_ref(negative_ref) if negative_ref else ""
-
-        return positive_prompt or "", negative_prompt or ""
-    except Exception:
-        return "", ""
-
-
-def empty_comfyui_exif_data():
-    return {
-        "meta": {"Source Identifier": "ComfyUI"},
-        "pos_prompt": [],
-        "pos_prompt_raw": "",
-        "neg_prompt_raw": "",
-    }
-
-
-def get_comfyui_exif_data(img: Image):
-    prompt = None
-    if img.format == "PNG":
-        prompt = img.info.get('prompt')
-    elif img.format == "WEBP":
-        exif = img.info.get("exif")
-        if exif:
-            split = [x.decode("utf-8", errors="ignore") for x in exif.split(b"\x00")]
-            prompt_str = find(split, lambda x: x.lower().startswith("prompt:"))
-            if prompt_str:
-                prompt = prompt_str.split(":", 1)[1] if prompt_str else None
-    if not prompt:
-        return empty_comfyui_exif_data()
-
-    try:
-        data: Dict[str, Any] = json.loads(prompt)
-    except Exception:
-        return empty_comfyui_exif_data()
-    meta_key = '3'
-    for i in data.keys():
-        try:
-            if data[i]["class_type"].startswith("KSampler"):
-                meta_key = i
-                break
-        except Exception:
-            pass
-
-    if meta_key not in data:
-        return empty_comfyui_exif_data()
-
-    meta = {}
-    KSampler_entry = data[meta_key]["inputs"]
-
-    # As a workaround to bypass parsing errors in the parser.
-    # https://github.com/jiw0220/stable-diffusion-image-metadata/blob/00b8d42d4d1a536862bba0b07c332bdebb2a0ce5/src/index.ts#L130
-    meta["Steps"] = KSampler_entry.get("steps", "Unknown")
-    meta["Sampler"] = KSampler_entry.get("sampler_name", "Unknown")
-    try:
-        meta["Model"] = data[KSampler_entry["model"][0]]["inputs"].get("ckpt_name")
-    except Exception:
-        meta["Model"] = None
-    meta["Source Identifier"] = "ComfyUI"
-
-    def get_text_from_clip(idx: str):
-        try:
-            inputs = data[idx]["inputs"]
-            if "text" in inputs:
-                text = inputs["text"]
-            elif "t5xxl" in inputs:
-                text = inputs["t5xxl"]
-            else:
-                return ""
-            if isinstance(text, list):  # type:CLIPTextEncode (NSP) mode:Wildcards
-                text = data[text[0]]["inputs"]["text"]
-            return text.strip()
-        except Exception:
-            return ""
-
-    has_impact_wildcard = any(
-        node_data.get("class_type") == "ImpactWildcardProcessor"
-        for node_data in data.values()
-        if isinstance(node_data, dict)
-    )
-
-    # Detection Point 1: Check if workflow contains ImpactWildcardProcessor
-    # If yes, immediately use the enhanced extraction and return
-    if has_impact_wildcard:
-        pos_prompt, neg_prompt = extract_comfyui_prompt_with_wildcard_support(
-            data, KSampler_entry
-        )
-        pos_prompt_arr = unique_by(parse_prompt(pos_prompt)["pos_prompt"])
-        return {
-            "meta": meta,
-            "pos_prompt": pos_prompt_arr,
-            "pos_prompt_raw": pos_prompt,
-            "neg_prompt_raw": neg_prompt
-        }
-
-    extract_all_prompts = os.getenv("IIB_COMFYUI_EXTRACT_ALL_PROMPTS", "false").lower() == "true"
-
-    if extract_all_prompts:
-        # 注意：此模式下无法自动区分正向和负向提示词，会全部归到正向提示词中
-        # 如需区分正负向，需根据工作流结构调整解析逻辑
-        all_prompts = []
-        for node_id, node_data in data.items():
-            try:
-                class_type = node_data.get("class_type", "")
-                inputs = node_data.get("inputs", {})
-
-                if "CLIPTextEncode" in class_type:
-                    text = inputs.get("text", "")
-                    if isinstance(text, list):
-                        text = data[text[0]]["inputs"].get("text", "")
-                    if text:
-                        all_prompts.append(text.strip())
-            except Exception:
-                pass
-
-        all_prompts_str = "\nBREAK\n".join(all_prompts) if all_prompts else ""
-        pos_prompt = all_prompts_str
-        neg_prompt = ""
-    else:
-        try:
-            in_node = data[str(KSampler_entry["positive"][0])]
-            if in_node["class_type"] != "FluxGuidance":
-                pos_prompt = get_text_from_clip(KSampler_entry["positive"][0])
-            else:
-                pos_prompt = get_text_from_clip(in_node["inputs"]["conditioning"][0])
-
-            neg_prompt = get_text_from_clip(KSampler_entry["negative"][0])
-        except Exception:
-            pos_prompt = ""
-            neg_prompt = ""
-
-    pos_prompt_arr = unique_by(parse_prompt(pos_prompt)["pos_prompt"])
-
-    # Detection Point 2: Fallback if no prompts were extracted
-    # If standard extraction failed, try the enhanced method
-    if has_impact_wildcard and (not pos_prompt_arr or not pos_prompt.strip()):
-        pos_prompt_fallback, neg_prompt_fallback = extract_comfyui_prompt_with_wildcard_support(
-            data, KSampler_entry
-        )
-        if pos_prompt_fallback:
-            pos_prompt = pos_prompt_fallback
-            pos_prompt_arr = unique_by(parse_prompt(pos_prompt_fallback)["pos_prompt"])
-
-        if neg_prompt_fallback:
-            neg_prompt = neg_prompt_fallback
-
-    return {
-        "meta": meta,
-        "pos_prompt": pos_prompt_arr,
-        "pos_prompt_raw": pos_prompt,
-        "neg_prompt_raw": neg_prompt
-    }
-
-def comfyui_exif_data_to_str(data):
-    pos_prompt = data.get("pos_prompt_raw", "")
-    neg_prompt = data.get("neg_prompt_raw", "")
-    if pos_prompt:
-        res = pos_prompt
-        if neg_prompt:
-            res += "\nNegative prompt: " + neg_prompt
-        res += "\n"
-    else:
-        res = ""
-    meta_arr = []
-    for k,v in data.get("meta", {}).items():
-        meta_arr.append(f'{k}: {v}')
-    return res + ", ".join(meta_arr)
 
 def _extract_usercomment_from_raw_exif(exif_bytes: bytes):
     """Fallback: extract UserComment (tag 0x9286) from raw EXIF bytes when piexif fails."""
@@ -1112,12 +855,10 @@ def get_frame_at_second(video_path, second):
     
 def get_data_file_path(filename):
     if hasattr(sys, '_MEIPASS'):
-        # Running in a PyInstaller bundle
-        base_path = os.path.join(sys._MEIPASS)
-    else:
-        # Running in a normal Python environment
-        base_path = os.path.join(os.path.dirname(__file__))
-    
+        return os.path.normpath(os.path.join(sys._MEIPASS, filename))
+
+    # Source and Nuitka retain the scripts/iib module layout.
+    base_path = os.path.dirname(__file__)
     return os.path.normpath(os.path.join(base_path, "../../", filename))
 
 
@@ -1162,3 +903,76 @@ def accumulate_streaming_response(resp: requests.Response) -> str:
             content_buffer += chunk_text
 
     return content_buffer.strip()
+
+
+def json_response_formats(name: str, schema: Dict[str, Any]) -> List[Optional[Dict[str, Any]]]:
+    """
+    Candidate `response_format` values for a JSON-schema constrained chat request,
+    in the order they should be tried:
+
+    1. OpenAI-standard structured output (`json_schema`), supported by OpenAI, llama.cpp,
+       vLLM, LM Studio, Ollama, MLX servers, ...
+    2. llama.cpp extension (`json_object` + `schema`) for older servers.
+    3. No constraint at all; the prompt asks for JSON and callers parse leniently.
+    """
+    return [
+        {"type": "json_schema", "json_schema": {"name": name, "schema": schema}},
+        {"type": "json_object", "schema": schema},
+        None,
+    ]
+
+
+# Substrings (lower-case) by which providers name `response_format` as the cause of an error,
+# e.g. LM Studio "'response_format.type' must be ...", OpenAI `"param": "response_format"`,
+# FastAPI/pydantic 422 `"loc": ["body", "response_format", ...]`.
+_RESPONSE_FORMAT_ERROR_MARKERS = ("response_format", "response format", "json_schema")
+
+
+def _is_response_format_rejection(resp: requests.Response) -> bool:
+    """True if a 400/422 response names `response_format` as the problem."""
+    if resp.status_code not in (400, 422):
+        return False
+    body = (resp.text or "").lower()
+    return any(marker in body for marker in _RESPONSE_FORMAT_ERROR_MARKERS)
+
+
+def post_chat_with_response_format_fallback(
+    url: str,
+    payload: Dict[str, Any],
+    response_formats: List[Optional[Dict[str, Any]]],
+    log_prefix: str = "[llm]",
+    **kwargs,
+) -> requests.Response:
+    """
+    POST a chat completion request, falling back to the next `response_format` candidate
+    when the provider rejects the request with 400/422 and the error names `response_format`.
+    Any other response (including unrelated 400/422 errors such as an oversized prompt) is
+    returned unchanged after the first request.
+
+    `payload["response_format"]` is left set to the accepted candidate, so callers that
+    retry with the same payload do not probe again. Network errors propagate to the caller.
+    """
+    from scripts.iib.logger import logger  # local import: scripts.iib.logger imports this module
+
+    current = payload.get("response_format")
+    idx = response_formats.index(current) if current in response_formats else 0
+    while True:
+        fmt = response_formats[idx]
+        if fmt is None:
+            payload.pop("response_format", None)
+        else:
+            payload["response_format"] = fmt
+        resp = requests.post(url, json=payload, **kwargs)
+        if idx == len(response_formats) - 1 or not _is_response_format_rejection(resp):
+            return resp
+        next_fmt = response_formats[idx + 1]
+        logger.warning(
+            "%s response_format=%s rejected status=%s body=%s; retrying with response_format=%s",
+            log_prefix,
+            fmt["type"] if fmt else None,
+            resp.status_code,
+            (resp.text or "")[:500],
+            next_fmt["type"] if next_fmt else None,
+        )
+        resp.close()
+        idx += 1

@@ -34,7 +34,7 @@ const imageMetadataKeys: Array<[string, string]> = [
   ['Size', 'size'],
 ];
 const imageMetaKeyMap = new Map<string, string>(imageMetadataKeys);
-const automaticExtraNetsRegex = /<(lora|hypernet):([a-zA-Z0-9_.-]+)(?::([0-9.]+))>/g;
+const automaticExtraNetsRegex = /<(lora|hypernet):([^:<>]+)(?::([0-9.]+))>/g;
 const automaticNameHash = /([a-zA-Z0-9_.]+)\(([a-zA-Z0-9]+)\)/;
 const getImageMetaKey = (key: string, keyMap: Map<string, string>) => keyMap.get(key.trim()) ?? key.trim();
 const stripKeys = ['Template: ', 'Negative Template: '] as const;
@@ -70,6 +70,121 @@ const preproccessConfigs = [
   { reg: /(Hashes): ({[^}]+})/g, key: 'hashes', value: preproccessFormatJSONValueFn },
   //...There should be many configs that need to be preprocessed in the future
 ];
+
+export const formatGenInfoValue = (v: any) => (v !== null && typeof v === 'object' ? JSON.stringify(v) : String(v))
+// objects as a quoted JSON string; text with a comma, colon or line break quoted as A1111 writes it
+export const quoteGenInfoValue = (v: any) => {
+  if (v !== null && typeof v === 'object') return JSON.stringify(JSON.stringify(v))
+  const text = String(v)
+  return /[,:\n]/.test(text) ? JSON.stringify(text) : text
+}
+
+const isPlainObjectArray = (v: any): v is Record<string, any>[] =>
+  Array.isArray(v) && v.every((x) => x && typeof x === 'object' && !Array.isArray(x))
+
+// a Civitai resource as two rows: `Civitai resource N` names it (name and version), `Civitai resource N AIR`
+// gives the air identifier for tools without its `urn:air:` prefix; the model version id stays out, the air
+// covers it, and the weight stays out because the <lora:> tags of the prompt already show it. The kind
+// (checkpoint, lora, …) is part of the air.
+const civitaiResourceRow = (res: Record<string, any>) => {
+  let row = String(res.modelName ?? '')
+  const version = res.modelVersionName ?? res.versionName
+  if (version) row += (row ? ' ' : '') + String(version)
+  return row
+}
+
+// the "name: hash, name: hash" pairs of a "Lora hashes" or "TI hashes" row; undefined when the row is no such list
+const hashPairs = (row: unknown): [string, string][] | undefined => {
+  if (typeof row !== 'string') return undefined
+  const pairs: [string, string][] = []
+  for (const part of row.split(',')) {
+    const colon = part.lastIndexOf(':')
+    const name = part.slice(0, colon).trim()
+    const hash = part.slice(colon + 1).trim()
+    if (colon < 0 || !name || !hash) return undefined
+    pairs.push([name, hash])
+  }
+  return pairs
+}
+
+// for display: leave out what the other rows already say and show FreeU stages and Civitai resources as rows.
+// The Hashes objects (written "Hashes" and computed "hashes") are shown as the rows A1111 uses: the model hash as
+// "Model hash", the LORA:<name> entries as "Lora hashes" and the embed:<name> entries as "TI hashes". Those two rows
+// list one "name [hash]" per line, also when A1111 wrote them as "name: hash, …". An entry whose row already has
+// its hash drops out, one the row lacks is added to it; an object left empty disappears and a hash that fits no
+// row stays as it is. The computed "resources" only restate the model row, the Lora hashes row and <lora:> tags.
+export function withoutDerivedDuplicates<T extends Record<string, any>>(meta: T): T {
+  const out: Record<string, any> = {}
+  for (const [key, value] of Object.entries(meta)) {
+    if (key === 'FreeU Stages' && isPlainObjectArray(value)) {
+      value.forEach((stage, i) => {
+        out[`FreeU Stage ${i + 1}`] = Object.entries(stage).map(([k, v]) => `${k.replace(/_factor$/, '')} ${v}`).join(', ')
+      })
+    } else if (key === 'Civitai resources' && isPlainObjectArray(value)) {
+      const tag = (i: number) => (value.length > 1 ? ` ${i + 1}` : '')
+      value.forEach((res, i) => {
+        out[`Civitai resource${tag(i)}`] = civitaiResourceRow(res)
+        // the air without its urn:air: namespace prefix; the kind (checkpoint, lora, …) is part of it
+        const air = typeof res.air === 'string' ? res.air.replace(/^urn:air:/, '') : ''
+        if (air) out[`Civitai resource${tag(i)} AIR`] = air
+      })
+    } else out[key] = value
+  }
+  delete out.resources
+
+  // the row each kind of entry belongs to, its prefix in the Hashes object and the pairs the row shows; a row that
+  // is not a list of pairs keeps its text and takes nothing more
+  const kinds = [
+    { row: 'Lora hashes', prefix: /^lora:/i },
+    { row: 'TI hashes', prefix: /^embed:/i },
+  ].map((kind) => ({ ...kind, pairs: out[kind.row] === undefined ? [] : hashPairs(out[kind.row]) as [string, string][] | undefined, changed: false }))
+  const hasHash = (pairs: [string, string][], hash: string) => pairs.some(([, h]) => h === hash)
+  let modelHash: string | undefined = out['Model hash'] === undefined ? undefined : String(out['Model hash'])
+  let addedModelHash = false
+  const rests: Record<string, Record<string, any>> = {}
+  for (const key of ['Hashes', 'hashes']) {
+    const hashes = out[key]
+    if (hashes === null || typeof hashes !== 'object' || Array.isArray(hashes)) continue
+    const rest: Record<string, any> = {}
+    for (const [k, v] of Object.entries(hashes)) {
+      const hash = String(v)
+      const kind = kinds.find((kd) => kd.prefix.test(k))
+      if (k === 'model' && (typeof v === 'string' || typeof v === 'number') && hash) {
+        if (modelHash === undefined) { modelHash = hash; addedModelHash = true; continue }
+        if (modelHash === hash) continue
+      } else if (kind?.pairs && typeof v === 'string' && hash) {
+        if (!hasHash(kind.pairs, hash)) {
+          kind.pairs.push([k.slice(k.indexOf(':') + 1), hash])
+          kind.changed = true
+        }
+        continue
+      }
+      rest[k] = v
+    }
+    rests[key] = rest
+  }
+  for (const kind of kinds) {
+    if (kind.pairs?.length) out[kind.row] = kind.pairs.map(([name, hash]) => `${name} [${hash}]`).join('\n')
+  }
+
+  const shown: Record<string, any> = {}
+  let placed = false
+  // the rows the Hashes objects gave rise to take the place of the first object
+  const place = () => {
+    if (placed) return
+    placed = true
+    if (addedModelHash) shown['Model hash'] = modelHash
+    for (const kind of kinds) if (kind.changed && !(kind.row in shown)) shown[kind.row] = out[kind.row]
+  }
+  for (const [key, value] of Object.entries(out)) {
+    if (key in rests) {
+      place()
+      if (Object.keys(rests[key]).length) shown[key] = rests[key]
+    } else if (!(key in shown)) shown[key] = value
+  }
+  place()
+  return shown as T
+}
 
 export function parse(parameters: string): ImageMeta {
   const metadata: ImageMeta = {};
@@ -117,10 +232,21 @@ export function parse(parameters: string): ImageMeta {
   let match;
   while ((match = regex.exec(detailsLine)) !== null) {
     let k = match[1];
-    const v = match[2].replace(/\\(.)/g, '$1');
+    // a quoted value is a JSON string literal; only text starting with { or [ becomes structure
+    let v = match[2].replace(/\\(.)/g, '$1');
+    let structured = true;
+    if (match[2].startsWith('"')) {
+      try {
+        v = JSON.parse(match[2]);
+        structured = /^\s*[{[]/.test(v);
+      } catch (e) {
+        // not a valid literal: keep the current path
+      }
+    }
     if (!k) continue;
     k = getImageMetaKey(k, imageMetaKeyMap);
-    metadata[k.trim()] = tryParseJson((v ?? '').trim());
+    const trimmed = (v ?? '').trim();
+    metadata[k.trim()] = structured ? tryParseJson(trimmed) : trimmed;
   }
 
   // 这些信息不是很重要，所以推后
@@ -142,7 +268,8 @@ export function parse(parameters: string): ImageMeta {
   metadata.negativePrompt = negativePrompt.join(' ').trim();
 
   // Extract resources
-  const extranets = [...prompt.matchAll(automaticExtraNetsRegex)];
+  // the prompt may arrive html-escaped (the image info view escapes before parsing), so match on the unescaped text
+  const extranets = [...unescapeHtml(prompt).matchAll(automaticExtraNetsRegex)];
   const resources: Resource[] = extranets.map(([, type, name, weight]) => ({
     type,
     name,

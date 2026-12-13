@@ -13,7 +13,7 @@ import {
   updateTag
 } from '@/api/db'
 import { SearchSelect, delay } from 'vue3-ts-util'
-import { PlusOutlined, ArrowRightOutlined } from '@/icon'
+import { PlusOutlined, ArrowRightOutlined, HistoryOutlined, SaveOutlined } from '@/icon'
 import { useGlobalStore } from '@/store/useGlobalStore'
 import { groupBy, uniqueId, debounce, cloneDeep } from 'lodash-es'
 import { createReactiveQueue, type Dict, useGlobalEventListen } from '@/util'
@@ -27,16 +27,33 @@ import { tagSearchHistory } from '@/store/searchHistory'
 import { useTagStore } from '@/store/useTagStore'
 import { useLocalStorage } from '@vueuse/core'
 import TipsCarousel from '@/components/TipsCarousel.vue'
+import { useBackgroundMaintenance } from '@/composables/useBackgroundMaintenance'
+import ImageViewNameModal from '@/components/ImageViewNameModal.vue'
+import { toImageViewTagRefs, useImageViewStore } from '@/store/useImageViewStore'
 
 const props = defineProps<{ tabIdx: number; paneIdx: number, searchScope?: string }>()
 const global = useGlobalStore()
 const showAutoUpdateFeatureTip = useLocalStorage('iib_auto_update_feature_tip_shown', false)
 const tagStore = useTagStore()
+
+/** 索引更新后标签缓存可能已过期：标为过期（旧值保持可见）并通知各网格立即补拉当前可视区标签 */
+const invalidateTagCache = () => {
+  tagStore.invalidateTagCache()
+}
 const queue = createReactiveQueue()
 const loading = computed(() => !queue.isIdle)
+/** 手动触发索引更新中的状态（与 queue 解耦，避免锁住搜索按钮） */
+const indexUpdating = ref(false)
 const info = ref<DataBaseBasicInfo>()
+const bg = useBackgroundMaintenance()
+/** 实验功能开启且后台未报错时，过期交给后台静默处理，不再显示黄色提示/手动更新按钮 */
+const hideExpiredAlert = computed(() => bg.enabled.value && !bg.backgroundFailed.value)
+/** 实验功能开启但索引还没追平：给一行轻提示，避免把"搜不到新图"当成 bug */
+const showIndexStaleHint = computed(() => bg.enabled.value && !!info.value?.expired)
 const showHistoryRecord = ref(false)
 const matchIds = ref<MatchImageByTagsReq>({ and_tags: [], or_tags: [], not_tags: [], folder_paths_str: props.searchScope })
+const imageViewStore = useImageViewStore()
+const saveViewVisible = ref(false)
 const tags = computed(() =>
   info.value ? info.value.tags.slice().sort((a, b) => b.count - a.count) : []
 )
@@ -81,6 +98,8 @@ watch(tagClassSearch, debounce((val) => {
 const pairid = uniqueId()
 const openedKeys = ref((classifyTags.value.map(v => v[0])))
 onMounted(async () => {
+  // 先确保实验功能配置已加载，避免 mount 时读到默认值导致误走阻塞式更新
+  await bg.loadSettings().catch(() => undefined)
   console.log(new Date().toLocaleString())
   info.value = await getDbBasicInfo()
   await delay(20)
@@ -90,7 +109,8 @@ onMounted(async () => {
     console.log(new Date().toLocaleString())
   })
   if (info.value.img_count && info.value.expired) {
-    if (global.autoUpdateIndex) {
+    // 实验功能开启时交给后台 worker，mount 不再阻塞等待索引更新
+    if (global.autoUpdateIndex && !bg.enabled.value) {
       await onUpdateBtnClick()
     }
   }
@@ -101,17 +121,29 @@ onMounted(async () => {
 
 useGlobalEventListen('searchIndexExpired', () => info.value && (info.value.expired = true))
 
-const onUpdateBtnClick = makeAsyncFunctionSingle(
-  () =>
-    queue.pushAction(async () => {
-      await updateImageData()
-      info.value = await getDbBasicInfo()
-      openedKeys.value = (classifyTags.value.map(v => v[0]))
-      
-      tagStore.tagMap.clear()
-      return info.value
-    }).res
-)
+const onUpdateBtnClick = makeAsyncFunctionSingle(async () => {
+  indexUpdating.value = true
+  try {
+    await updateImageData()
+    info.value = await getDbBasicInfo()
+    openedKeys.value = (classifyTags.value.map(v => v[0]))
+
+    invalidateTagCache()
+    return info.value
+  } finally {
+    indexUpdating.value = false
+  }
+})
+
+// 后台静默维护完成一轮索引更新后，重新拉取标签列表（不刷新已打开的匹配结果）
+useGlobalEventListen('backgroundMaintenanceUpdated', async () => {
+  try {
+    info.value = await getDbBasicInfo()
+    invalidateTagCache()
+  } catch (error) {
+    // 后台刷新标签失败不打扰用户，下次轮询/进入页面会再拉
+  }
+})
 
 const query = () => {
   tagSearchHistory.value.add(matchIds.value)
@@ -119,7 +151,7 @@ const query = () => {
 }
 
 const reuse = (record: MatchImageByTagsReq) => {
-  matchIds.value = record
+  matchIds.value = cloneDeep(record)
   showHistoryRecord.value = false
   query()
 }
@@ -151,11 +183,17 @@ const onAddTagBtnSubmit = async () => {
   addTagName.value = ''
   addInputing.value = false
 }
+const removeFromFilters = (tagId: TagId) => {
+  matchIds.value.and_tags = matchIds.value.and_tags.filter((v) => v !== tagId)
+  matchIds.value.or_tags = matchIds.value.or_tags.filter((v) => v !== tagId)
+  matchIds.value.not_tags = matchIds.value.not_tags.filter((v) => v !== tagId)
+}
 const onTagRemoveClick = (tagId: TagId) => {
   Modal.confirm({
     title: t('confirmDelete'),
     async onOk () {
       await removeCustomTag({ tag_id: tagId })
+      removeFromFilters(tagId)
       const idx = info.value?.tags.findIndex((v) => v.id === tagId) ?? -1
       info.value?.tags.splice(idx, 1)
       global.conf?.all_custom_tags.splice(
@@ -170,9 +208,7 @@ const selectedTagIds = computed(
 )
 const onTagClick = (tag: Tag) => {
   if (selectedTagIds.value.has(tag.id)) {
-    matchIds.value.and_tags = matchIds.value.and_tags.filter((v) => v !== tag.id)
-    matchIds.value.or_tags = matchIds.value.or_tags.filter((v) => v !== tag.id)
-    matchIds.value.not_tags = matchIds.value.not_tags.filter((v) => v !== tag.id)
+    removeFromFilters(tag.id)
   } else {
     matchIds.value.and_tags.push(tag.id)
   }
@@ -210,8 +246,39 @@ const tagListFilter = (list: Tag[], name: string) => {
   return list.slice(0, max)
 }
 
+/** A history record that refers to a deleted tag cannot be restored; the user can delete it. */
+const historyDisabledReason = (record: MatchImageByTagsReq) => {
+  if (!info.value) {
+    return
+  }
+  const known = new Set(info.value.tags.map((v) => v.id))
+  const ids = [...record.and_tags, ...record.or_tags, ...record.not_tags]
+  return ids.some((id) => !known.has(id)) ? t('searchHistoryTagDeleted') : undefined
+}
+
 const tagIdsToString = (tagIds: TagId[]) => {
   return tagIds.map((id) => tags.value.find((v) => v.id === id)?.name).join(', ')
+}
+
+const saveViewDefaultName = computed(() => {
+  const names = [...matchIds.value.and_tags, ...matchIds.value.or_tags, ...matchIds.value.not_tags]
+    .map((id) => tags.value.find((tag) => tag.id === id)?.name)
+    .filter(Boolean)
+    .slice(0, 3)
+  return names.join(' + ') || t('imageViewDefaultName')
+})
+
+const saveImageView = (name: string) => {
+  imageViewStore.addView(name, {
+    type: 'tags',
+    condition: {
+      folder_paths_str: matchIds.value.folder_paths_str,
+      and_tags: toImageViewTagRefs(tags.value, matchIds.value.and_tags),
+      or_tags: toImageViewTagRefs(tags.value, matchIds.value.or_tags),
+      not_tags: toImageViewTagRefs(tags.value, matchIds.value.not_tags)
+    }
+  })
+  message.success(t('imageViewSaved'))
 }
 
 </script>
@@ -219,7 +286,7 @@ const tagIdsToString = (tagIds: TagId[]) => {
   <div class="container">
     
   <a-modal v-model:visible="showHistoryRecord" width="70vw" mask-closable @ok="showHistoryRecord = false">
-    <HistoryRecord :records="tagSearchHistory" @reuse-record="reuse">
+    <HistoryRecord :records="tagSearchHistory" :disabled-reason="historyDisabledReason" @reuse-record="reuse">
       <template #default="{ record }">
         <div style="padding-right: 16px;">
           <a-row v-if="record.and_tags.length">
@@ -248,10 +315,16 @@ const tagIdsToString = (tagIds: TagId[]) => {
       </template>
     </HistoryRecord>
   </a-modal>
+  <ImageViewNameModal
+    v-model:visible="saveViewVisible"
+    :title="$t('saveAsView')"
+    :default-name="saveViewDefaultName"
+    @confirm="saveImageView"
+  />
     <ASelect v-if="false" />
     <template v-if="info">
       <a-alert
-        v-if="!showAutoUpdateFeatureTip"
+        v-if="!showAutoUpdateFeatureTip && !hideExpiredAlert"
         type="info"
         show-icon
         :message="$t('autoUpdateFeatureTip')"
@@ -266,27 +339,28 @@ const tagIdsToString = (tagIds: TagId[]) => {
         </template>
       </a-alert>
       <a-alert
-        v-if="info.expired && !global.autoUpdateIndex"
+        v-if="info.expired && !global.autoUpdateIndex && !bg.enabled.value"
         type="warning"
         show-icon
         :message="$t('indexExpiredManualUpdate')"
         style="margin-bottom: 8px;"
         closable
       />
+      <div v-if="showIndexStaleHint" class="index-stale-hint">{{ $t('indexStaleHint') }}</div>
       <div>
         <div class="search-bar">
           <div class="form-name">{{ $t('exactMatch') }}</div>
           <SearchSelect :conv="conv" mode="multiple" style="width: 100%" :options="tags"
             v-model:value="matchIds.and_tags" :disabled="!tags.length" :placeholder="$t('selectExactMatchTag')" />
-          <AButton @click="onUpdateBtnClick" :loading="!queue.isIdle" type="primary"
+          <AButton @click="onUpdateBtnClick" :loading="indexUpdating" type="primary"
             v-if="!info.img_count">
             {{ $t('generateIndexHint') }}</AButton>
           <template v-else>
-            <AButton type="primary" @click="query" :loading="!queue.isIdle">{{
+            <AButton type="primary" @click="query">{{
         $t('search') }}
             </AButton>
-            <AButton @click="onUpdateBtnClick" :loading="!queue.isIdle"
-              v-if="info.expired && !global.autoUpdateIndex"
+            <AButton @click="onUpdateBtnClick" :loading="indexUpdating"
+              v-if="info.expired && !global.autoUpdateIndex && !bg.enabled.value"
               style="margin-left: 8px;">
               {{ $t('UpdateIndex') }}
             </AButton>
@@ -296,8 +370,16 @@ const tagIdsToString = (tagIds: TagId[]) => {
           <div class="form-name">{{ $t('anyMatch') }}</div>
           <SearchSelect :conv="conv" mode="multiple" style="width: 100%" :options="tags"
             v-model:value="matchIds.or_tags" :disabled="!tags.length" :placeholder="$t('selectAnyMatchTag')" />
-            <div style="padding-left: 4px"></div>
-            <AButton @click="showHistoryRecord = true">{{ $t('history') }}</AButton>
+            <div class="view-actions">
+              <AButton @click="showHistoryRecord = true">
+                <template #icon><HistoryOutlined /></template>
+                {{ $t('history') }}
+              </AButton>
+              <AButton @click="saveViewVisible = true">
+                <template #icon><SaveOutlined /></template>
+                {{ $t('saveAsView') }}
+              </AButton>
+            </div>
         </div>
         <div class="search-bar">
           <div class="form-name">{{ $t('exclude') }}</div>
@@ -367,6 +449,13 @@ const tagIdsToString = (tagIds: TagId[]) => {
   </div>
 </template>
 <style scoped lang="scss">
+.index-stale-hint {
+  margin: 0 4px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #8c8c8c;
+}
+
 .spin-container {
   text-align: center;
   background: rgba(0, 0, 0, 0.05);
@@ -420,6 +509,13 @@ const tagIdsToString = (tagIds: TagId[]) => {
       flex-shrink: 0;
       padding: 4px 8px;
       width: 128px;
+    }
+
+    .view-actions {
+      display: flex;
+      flex-shrink: 0;
+      gap: 8px;
+      margin-left: 4px;
     }
   }
 

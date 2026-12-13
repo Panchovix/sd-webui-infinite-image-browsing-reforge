@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { t } from '@/i18n'
-import { useGlobalStore } from '@/store/useGlobalStore'
+import { useGlobalStore, type PreviewInitialZoom } from '@/store/useGlobalStore'
 import NumInput from '@/components/numInput.vue'
+import GridCellLevelSlider from '@/components/gridCellLevelSlider.vue'
+import { nearestGridCellLevel } from '@/util/gridCellLevel'
 import sampleImg from './sample.webp'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { watch } from 'vue'
 import { debounce } from 'lodash-es'
 
@@ -23,6 +25,13 @@ function reduceImageResolution (imagePath: string, scaleFactor: number) {
 }
 
 const g = useGlobalStore()
+const previewInitialZoomOptions = computed<{ label: string, value: PreviewInitialZoom }[]>(() => [
+  { value: 'shrinkToFit', label: t('previewInitialZoomShrinkToFit') },
+  { value: 'fit', label: t('previewInitialZoomFit') },
+  { value: 'oneToOne', label: t('previewInitialZoomOneToOne') }
+])
+/** 档位对应的目标像素宽，仅用于设置页的预览图 */
+const previewWidth = computed(() => nearestGridCellLevel(g.defaultGridCellWidth))
 const thuImg = ref('')
 watch(() => [g.enableThumbnail, g.gridThumbnailResolution], debounce(async () => {
   if (g.enableThumbnail) {
@@ -34,7 +43,7 @@ watch(() => [g.enableThumbnail, g.gridThumbnailResolution], debounce(async () =>
 </script>
 <template>
   <a-form-item :label="t('defaultGridCellWidth')">
-    <NumInput :min="64" :max="1024" :step="8" v-model="g.defaultGridCellWidth" />
+    <GridCellLevelSlider v-model:value="g.defaultGridCellWidth" />
   </a-form-item>
   <a-form-item :label="t('useThumbnailPreview')">
     <a-switch v-model:checked="g.enableThumbnail" />
@@ -44,7 +53,7 @@ watch(() => [g.enableThumbnail, g.gridThumbnailResolution], debounce(async () =>
   </a-form-item>
   <a-form-item :label="t('livePreview')">
     <div>
-      <img :width="g.defaultGridCellWidth" :height="g.defaultGridCellWidth" :src="g.enableThumbnail ? thuImg : sampleImg">
+      <img :width="previewWidth" :height="previewWidth" :src="g.enableThumbnail ? thuImg : sampleImg">
     </div>
   </a-form-item>
   <a-form-item :label="t('defaultShowChangeIndicators')">
@@ -55,6 +64,9 @@ watch(() => [g.enableThumbnail, g.gridThumbnailResolution], debounce(async () =>
   </a-form-item>
   <a-form-item :label="t('previewMaskBackgroundOpacity')">
     <NumInput :min="0" :max="1" :step="0.05" v-model="g.previewBgOpacity" />
+  </a-form-item>
+  <a-form-item :label="t('previewInitialZoom')">
+    <a-select v-model:value="g.previewInitialZoom" :options="previewInitialZoomOptions" style="width: 280px" />
   </a-form-item>
 </template>
 <style lang="scss" scoped></style>

@@ -1,15 +1,13 @@
 import { type FileTransferTabPane, type Shortcut  } from '@/store/useGlobalStore'
 import { useMouseInElement } from '@vueuse/core'
-import { ref } from 'vue'
+import { ref, nextTick } from 'vue'
 import { genInfoCompleted, getImageGenerationInfo, openFolder, openWithDefaultApp, setImgPath } from '@/api'
-import {
-  delay,
-  useWatchDocument} from 'vue3-ts-util'
+import { useWatchDocument } from 'vue3-ts-util'
 import {
   createReactiveQueue,
   isImageFile,
   copy2clipboardI18n} from '@/util'
-import { type FileNodeInfo, deleteFiles, moveFiles, copyFiles } from '@/api/files'
+import { type FileNodeInfo, deleteFiles } from '@/api/files'
 import { last, range, uniqueId } from 'lodash-es'
 import * as Path from '@/util/path'
 import { Checkbox, Modal, message } from 'ant-design-vue'
@@ -18,10 +16,11 @@ import { t } from '@/i18n'
 import { batchUpdateImageTag, toggleCustomTagToImg } from '@/api/db'
 import { downloadFileInfoJSON, downloadFiles, toRawFileUrl } from '@/util/file'
 import { getShortcutStrFromEvent } from '@/util/shortcut'
-import { MultiSelectTips, openAddNewTagModal, openRenameFileModal } from '@/components/functionalCallableComp'
+import { MultiSelectTips, openAddNewTagModal, openRenameFileModal, openTransferToFolderModal } from '@/components/functionalCallableComp'
 import { batchDownload, events, imgTransferBus, stackCache, tagStore, useEventListen, useHookShareState, global } from '.'
-import { closeImageFullscreenPreview, openImageFullscreenPreview } from '@/util/imagePreviewOperation'
 import { openTiktokViewWithFiles } from '@/util/tiktokHelper'
+import { copyFilesAndUpdateViews, moveFilesAndUpdateViews } from './transferResult'
+import { getVisibleRange } from '@/util/scroller'
 
 
 export function useFileItemActions (
@@ -45,33 +44,30 @@ export function useFileItemActions (
   } = useHookShareState().toRefs()
   const nor = Path.normalize
   useEventListen('removeFiles', ({ paths, loc }) => {
-    if (nor(loc) !== nor(currLocation.value)) {
+    // a search result grid reports '/' as its location, so the folder views of the removed files
+    // (in other panes) would ignore the event: look at the folder of each path in that case
+    const here = nor(currLocation.value)
+    const mine = nor(loc) === here ? paths : paths.filter(path => nor(Path.getParentDirectory(path)) === here)
+    if (!mine.length) {
       return
     }
     const top = last(stack.value)
     if (!top) {
       return
     }
-    paths.forEach(path => deletedFiles.value.add(path))
-    paths.filter(isImageFile).forEach(path => deletedFiles.value.add(path.replace(/\.\w+$/, '.txt')))
+    mine.forEach(path => deletedFiles.value.add(path))
+    mine.filter(isImageFile).forEach(path => deletedFiles.value.add(path.replace(/\.\w+$/, '.txt')))
   })
 
-  useEventListen('addFiles', ({ files, loc }) => {
-    if (nor(loc) !== nor(currLocation.value)) {
-      return
+  useEventListen('refreshLocation', ({ loc }) => {
+    if (nor(loc) === nor(currLocation.value)) {
+      eventEmitter.value.emit('refresh')
     }
-    const top = last(stack.value)
-    if (!top) {
-      return
-    }
-
-    top.files.unshift(...files)
   })
 
   const q = createReactiveQueue()
   const onFileItemClick = async (e: MouseEvent, file: FileNodeInfo, idx: number) => {
     previewIdx.value = idx
-    global.fullscreenPreviewInitialUrl = toRawFileUrl(file)
     const idxInSelected = multiSelectedIdxs.value.indexOf(idx)
     if (e.shiftKey) {
       if (idxInSelected !== -1) {
@@ -92,11 +88,15 @@ export function useFileItemActions (
       }
       e.stopPropagation()
     } else {
+      // 全屏预览现在由应用级 FullscreenPreview 托管：普通点击图片时在这里打开
+      if (file.type === 'file' && isImageFile(file.name)) {
+        previewing.value = true
+      }
       await openNext(file)
     }
   }
 
-  const onContextMenuClick = async (e: MenuInfo, file: FileNodeInfo, idx: number) => {
+  const onContextMenuClick = async (e: MenuInfo & { folder?: string }, file: FileNodeInfo, idx: number): Promise<unknown> => {
     const url = toRawFileUrl(file)
     const path = currLocation.value
     const preset = { IIB_container_id: parent.IIB_container_id } 
@@ -158,25 +158,41 @@ export function useFileItemActions (
       message.success(t(action === 'add' ? 'addCompleted' : 'removeCompleted'))
       return 
     } else if (key.startsWith('copy-to-')){
-      const targetPath = key.split('copy-to-')[1]
+      const targetPath = key.slice('copy-to-'.length)
       const selectedFiles = getSelectedImg()
-      const paths = selectedFiles.map((v) => v.fullpath)
-      await copyFiles(paths, targetPath, true)
-      events.emit('addFiles', { files: selectedFiles, loc: targetPath })
-      message.success(t('copySuccess'))
+      await copyFilesAndUpdateViews({
+        paths: selectedFiles.map((v) => v.fullpath),
+        from: currLocation.value,
+        dest: targetPath,
+        createDestFolder: true,
+        continueOnError: true
+      })
       return
     } else if (key.startsWith('move-to-')){
-      const targetPath = key.split('move-to-')[1]
+      const targetPath = key.slice('move-to-'.length)
       const selectedFiles = getSelectedImg()
-      const paths = selectedFiles.map((v) => v.fullpath)
-      await moveFiles(paths, targetPath, true)
-      events.emit('removeFiles', { paths, loc: currLocation.value })
-      events.emit('addFiles', { files: selectedFiles, loc: targetPath })
-      message.success(t('moveSuccess'))
+      await moveFilesAndUpdateViews({
+        paths: selectedFiles.map((v) => v.fullpath),
+        from: currLocation.value,
+        dest: targetPath,
+        createDestFolder: true,
+        continueOnError: true
+      })
       return
     }
 
     switch (e.key) {
+      case 'moveToOtherFolder':
+      case 'copyToOtherFolder': {
+        const mode = e.key === 'moveToOtherFolder' ? 'move' : 'copy'
+        const paths = getSelectedImg().map(v => v.fullpath)
+        const dest = await openTransferToFolderModal(mode, Path.getParentDirectory(file.fullpath), e.folder)
+        if (dest) {
+          const transfer = mode === 'move' ? moveFilesAndUpdateViews : copyFilesAndUpdateViews
+          await transfer({ paths, from: path, dest, createDestFolder: true, continueOnError: true })
+        }
+        return
+      }
       case 'previewInNewWindow':
         return window.open(url)
       case 'copyFilePath':
@@ -199,6 +215,8 @@ export function useFileItemActions (
         const map = tagStore.tagMap
         map.set(newPath, map.get(file.fullpath) ?? [])
         map.delete(file.fullpath)
+        // the copied value may be outdated or still loading, refetch it for the new path
+        tagStore.refreshTags([newPath])
         file.fullpath = newPath
         file.name =  newPath.split(/[\\/]/).pop() ?? ''
         return 
@@ -218,16 +236,13 @@ export function useFileItemActions (
         }
         const absolutePath = Path.normalizeRelativePathToAbsolute(dir.dir, global.conf?.sd_cwd!)
         const selectedImg = getSelectedImg()
-        await moveFiles(
-          selectedImg.map((v) => v.fullpath),
-          absolutePath,
-          true
-        )
-        events.emit('removeFiles', {
+        await moveFilesAndUpdateViews({
           paths: selectedImg.map((v) => v.fullpath),
-          loc: currLocation.value
+            from: currLocation.value,
+          dest: absolutePath,
+          createDestFolder: true,
+          continueOnError: true
         })
-        events.emit('addFiles', { files: selectedImg, loc: absolutePath })
         break
       }
       case 'send2controlnet-img2img':
@@ -323,21 +338,25 @@ export function useFileItemActions (
         const selectedFiles = getSelectedImg()
         const removeFile = async () => {
           const paths = selectedFiles.map((v) => v.fullpath)
+          // 全屏预览现在是应用级组件，删除不会把它卸载：记下正在看的图，列表更新后按 fullpath 跟住
+          const previewedPath = previewing.value ? sortedFiles.value[previewIdx.value]?.fullpath : undefined
           await deleteFiles(paths)
           message.success(t('deleteSuccess'))
-          if (previewing.value) {
-            const isFullscreenFirst = toRawFileUrl(file) === global.fullscreenPreviewInitialUrl
-            const isEnd = previewIdx.value === sortedFiles.value.length - 1
-            if (isFullscreenFirst || isEnd) {
-              closeImageFullscreenPreview()
-              await delay(100)
-              if (isFullscreenFirst && sortedFiles.value.length > 1) {
-                const nextIdx = previewIdx.value
-                delay(0).then(() => openImageFullscreenPreview(nextIdx, stackViewEl.value!))
-              }
-            }
-          }
           events.emit('removeFiles', { paths: paths, loc: currLocation.value })
+          if (!previewing.value) {
+            return
+          }
+          await nextTick()
+          if (!sortedFiles.value.length) {
+            // 列表空了：没有可看的图，关掉预览
+            previewing.value = false
+            return
+          }
+          const idx = previewedPath
+            ? sortedFiles.value.findIndex((v) => v.fullpath === previewedPath)
+            : -1
+          // 当前图被删掉时停在原位置（列表已顺移，即下一张）；索引越界则收到最后一张
+          previewIdx.value = idx >= 0 ? idx : Math.min(previewIdx.value, sortedFiles.value.length - 1)
         }
         if (selectedFiles.length === 1 && global.ignoredConfirmActions.deleteOneOnly) {
           return removeFile()
@@ -381,7 +400,7 @@ export function useFileItemActions (
     const keysStr = getShortcutStrFromEvent(e)
     if (previewing.value) {
       if (keysStr === 'Esc') {
-        closeImageFullscreenPreview()
+        previewing.value = false
       }
       const action = Object.entries(global.shortcut).find(
         (v) => v[1] === keysStr && v[1]
@@ -432,15 +451,15 @@ export function useFileItemActions (
           case 'PageUp': {
             e.preventDefault()
             e.stopPropagation()
-            const step = s ? Math.max(s.$_endIndex - s.$_startIndex, 1) : 1
-            const curr = s?.$_startIndex ?? 0
+            const step = Math.max(getVisibleRange(s).end - getVisibleRange(s).start, 1)
+            const curr = getVisibleRange(s).start
             return scrollToIndex(curr - step)
           }
           case 'PageDown': {
             e.preventDefault()
             e.stopPropagation()
-            const step = s ? Math.max(s.$_endIndex - s.$_startIndex, 1) : 1
-            const curr = s?.$_startIndex ?? 0
+            const step = Math.max(getVisibleRange(s).end - getVisibleRange(s).start, 1)
+            const curr = getVisibleRange(s).start
             return scrollToIndex(curr + step)
           }
           case 'Home': {

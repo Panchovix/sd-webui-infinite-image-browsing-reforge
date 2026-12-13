@@ -12,15 +12,23 @@ import { getShortcutStrFromEvent } from '@/util/shortcut'
 import { isTauri } from '@/util/env'
 import ImageSetting from './ImageSetting.vue'
 import AutoTagSettings from './AutoTagSettings.vue'
+import DataBackupSettings from './DataBackupSettings.vue'
 import { openRebuildImageIndexModal } from '@/components/functionalCallableComp'
 import { Dict } from '@/util'
-import { message } from 'ant-design-vue'
+import { Modal, message } from 'ant-design-vue'
 import { throttle, debounce } from 'lodash-es'
 import { useLocalStorage } from '@vueuse/core'
 import { prefix } from '@/util/const'
+import { useBackgroundMaintenance } from '@/composables/useBackgroundMaintenance'
 
 const globalStore = useGlobalStore()
 const wsStore = useWorkspeaceSnapshot()
+
+// 后台静默维护（实验性）：入口打开与启动页 banner 共用的 modal
+const {
+  settings: backgroundMaintenanceSettings,
+  openModal: openBackgroundMaintenanceModal
+} = useBackgroundMaintenance()
 
 const langChanged = ref(false)
 const reload = async () => {
@@ -95,6 +103,17 @@ const isShortcutConflict = (keyStr: string) => {
   return keyStr && keyStr in shortCutsCountRec.value && shortCutsCountRec.value[keyStr] > 1
 }
 const disableMaximize = useLocalStorage(prefix+'disable_maximize', false)
+const applySortToAllFolders = () => {
+  Modal.confirm({
+    title: t('applySortToAllFolders'),
+    content: t('applySortToAllFoldersConfirm'),
+    okText: t('confirm'),
+    cancelText: t('cancel'),
+    onOk: () => {
+      globalStore.folderSortMethods = {}
+    }
+  })
+}
 const showPresetShortcutModal = ref(false)
 const presetShortcutGroups = computed(() => ([
   {
@@ -134,6 +153,16 @@ const presetShortcutGroups = computed(() => ([
         keys: 'Esc',
         location: t('shortcutPresetLocationFullscreen'),
         action: t('shortcutPresetActionFullscreenExit')
+      },
+      {
+        keys: '+ / -',
+        location: t('shortcutPresetLocationFullscreen'),
+        action: t('shortcutPresetActionFullscreenZoom')
+      },
+      {
+        keys: '1 / 0',
+        location: t('shortcutPresetLocationFullscreen'),
+        action: t('shortcutPresetActionFullscreenActualFit')
       }
     ]
   },
@@ -190,6 +219,15 @@ const presetShortcutGroups = computed(() => ([
         <a-switch v-model:checked="globalStore.autoUpdateIndex" />
         <span style="margin-left: 8px;color: #666;">{{ t('autoUpdateIndexDesc') }}</span>
       </a-form-item>
+      <a-form-item :label="$t('backgroundMaintenance')">
+        <a-button @click="openBackgroundMaintenanceModal">{{ $t('backgroundMaintenanceOpen') }}</a-button>
+        <span style="margin-left: 8px;color: #666;">
+          {{ backgroundMaintenanceSettings.index ? $t('backgroundMaintenanceEnabled') : $t('backgroundMaintenanceDisabled') }}
+        </span>
+      </a-form-item>
+
+      <h2>{{ t('dataBackupTitle') }}</h2>
+      <DataBackupSettings />
 
       <h2>{{ t('autoRefresh') }}</h2>
       <a-form-item :label="$t('autoRefreshWalkMode')">
@@ -218,8 +256,19 @@ const presetShortcutGroups = computed(() => ([
       <a-form-item :label="$t('showRandomImageInStartup')">
         <a-switch v-model:checked="globalStore.showRandomImageInStartup" />
       </a-form-item>
+      <a-form-item :label="$t('showRecentInStartup')">
+        <a-switch v-model:checked="globalStore.showRecentInStartup" />
+      </a-form-item>
       <a-form-item :label="$t('defaultSortingMethod')">
         <search-select v-model:value="globalStore.defaultSortingMethod" :conv="sortMethodConv" :options="sortMethods" />
+        <div style="margin-top: 8px;">
+          <a-button :disabled="!Object.keys(globalStore.folderSortMethods).length" @click="applySortToAllFolders">
+            {{ $t('applySortToAllFolders') }}
+          </a-button>
+        </div>
+      </a-form-item>
+      <a-form-item :label="$t('rememberSortPerFolder')">
+        <a-switch v-model:checked="globalStore.rememberSortPerFolder" />
       </a-form-item>
 
       <a-form-item :label="$t('longPressOpenContextMenu')">
