@@ -44,6 +44,7 @@ function setup(isWin = false) {
     }
   }
   modules['@/util/path'] = load('util/path.ts', modules)
+  modules['@/util/reforgeTransfer'] = load('util/reforgeTransfer.ts', modules)
   const picker = modules['@/components/functionalCallableComp'] = load('components/functionalCallableComp.tsx', modules)
   const { onContextMenuClick } = load('page/fileTransfer/hooks/useFileItemActions.tsx', modules).useFileItemActions({})
   return { picker, onContextMenuClick, state, files, calls, confirm(input) {

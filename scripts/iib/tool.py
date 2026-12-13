@@ -24,6 +24,8 @@ from scripts.iib.timeline import tlog
 sd_img_dirs = [
     "outdir_txt2img_samples",
     "outdir_img2img_samples",
+    "outdir_video_samples",
+    "outdir_audio_samples",
     "outdir_save",
     "outdir_extras_samples",
     "outdir_grids",
@@ -172,7 +174,15 @@ def get_sd_webui_conf(**kwargs):
     try:
         from modules.shared import opts
 
-        return opts.data
+        # WebUI omits unsaved defaults from opts.data. Use the resolved options
+        # without mutating the shared settings or overriding explicit empty paths.
+        conf = opts.data.copy()
+        for key in sd_img_dirs:
+            if key not in conf:
+                value = getattr(opts, key, None)
+                if isinstance(value, str) and value:
+                    conf[key] = value
+        return conf
     except:
         pass
     try:
@@ -181,7 +191,7 @@ def get_sd_webui_conf(**kwargs):
             obj = json.loads(f.read())
             if kwargs.get("sd_webui_path_relative_to_config"):
                 for dir in sd_img_dirs:
-                    if obj[dir] and not os.path.isabs(obj[dir]):
+                    if obj.get(dir) and not os.path.isabs(obj[dir]):
                         obj[dir] = os.path.normpath(
                             os.path.join(sd_conf_path, "../", obj[dir])
                         )

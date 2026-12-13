@@ -359,6 +359,8 @@ export const useGlobalStore = defineStore(
         'outdir_save',
         'outdir_txt2img_samples',
         'outdir_img2img_samples',
+        'outdir_video_samples',
+        'outdir_audio_samples',
         'outdir_img2img_grids',
         'outdir_txt2img_grids'
       ]

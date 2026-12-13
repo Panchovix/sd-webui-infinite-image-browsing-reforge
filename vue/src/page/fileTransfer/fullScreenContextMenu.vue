@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { availableTargets } from '@/util/reforgeTransfer'
+import { isImageFile } from '@/util/file'
 import { aiChat, getImageGenerationInfo, getImageExif } from '@/api'
 import type { FileNodeInfo } from '@/api/files'
 import ExifBrowser from '@/components/ExifBrowser.vue'
@@ -483,6 +485,7 @@ const editPromptAndReload = async () => {
   if (filePath() === path) loadGenInfo(path)
 }
 
+const mediaTargets = availableTargets()
 </script>
 
 <template>
@@ -557,15 +560,20 @@ const editPromptAndReload = async () => {
             <template #overlay>
               <a-menu @click="emit('contextMenuClick', $event, file, idx)">
                 <template v-if="global.conf?.launch_mode !== 'server'">
-                  <a-menu-item key="send2txt2img">{{ $t('sendToTxt2img') }}</a-menu-item>
-                  <a-menu-item key="send2img2img">{{ $t('sendToImg2img') }}</a-menu-item>
-                  <a-menu-item key="send2inpaint">{{ $t('sendToInpaint') }}</a-menu-item>
-                  <a-menu-item key="send2extras">{{ $t('sendToExtraFeatures') }}</a-menu-item>
-                  <a-sub-menu key="sendToThirdPartyExtension" :title="$t('sendToThirdPartyExtension')">
-                    <a-menu-item key="send2controlnet-txt2img">ControlNet - {{ $t('t2i') }}</a-menu-item>
-                    <a-menu-item key="send2controlnet-img2img">ControlNet - {{ $t('i2i') }}</a-menu-item>
-                    <a-menu-item key="send2outpaint">openOutpaint</a-menu-item>
-                  </a-sub-menu>
+                  <a-menu-item v-for="target in mediaTargets" :key="'sendParams-' + target.tab">
+                    {{ $t(target.label) }}
+                  </a-menu-item>
+                  <template v-if="isImageFile(file.name)">
+                    <a-menu-item v-if="!mediaTargets" key="send2txt2img">{{ $t('sendToTxt2img') }}</a-menu-item>
+                    <a-menu-item key="send2img2img">{{ $t('sendToImg2img') }}</a-menu-item>
+                    <a-menu-item key="send2inpaint">{{ $t('sendToInpaint') }}</a-menu-item>
+                    <a-menu-item key="send2extras">{{ $t('sendToExtraFeatures') }}</a-menu-item>
+                    <a-sub-menu key="sendToThirdPartyExtension" :title="$t('sendToThirdPartyExtension')">
+                      <a-menu-item key="send2controlnet-txt2img">ControlNet - {{ $t('t2i') }}</a-menu-item>
+                      <a-menu-item key="send2controlnet-img2img">ControlNet - {{ $t('i2i') }}</a-menu-item>
+                      <a-menu-item key="send2outpaint">openOutpaint</a-menu-item>
+                    </a-sub-menu>
+                  </template>
                 </template>
                 <a-menu-item key="send2BatchDownload">{{ $t('sendToBatchDownload') }}</a-menu-item>
                 <a-sub-menu key="copy2target" :title="$t('copyTo')">

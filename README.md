@@ -24,6 +24,12 @@
 If you would like to support more software, please refer to: [parsers](https://github.com/zanllp/sd-webui-infinite-image-browsing/tree/main/scripts/iib/parsers) or [pixiv_iib_plugin](https://github.com/zanllp/pixiv_iib_plugin)
 
 ## Key Features
+### Send generation parameters to reForge
+
+Open the context menu of an image, video or audio file in the embedded browser. Choose **Send to txt2media**, **Send to Video** or **Send to Audio**. Only tabs enabled in reForge are listed. The destination handles generation parameters using the same paste fields as PNG Info. This transfers text and settings only. Reference media, masks and source frames must be supplied separately.
+
+IIB reads the generation comment from reForge MP4, FLAC, WAV and MP3 files, with a matching text sidecar as fallback. Files without generation info leave the destination unchanged. The startup page includes the configured Video and Audio folders when they exist. Standalone mode has no WebUI destinations.
+
 ### Embedded WebUI
 - The dark theme uses `#0B0F19` and `#101420` to match reForge.
 - Mouse-focused zoom in single-image fullscreen preview, so wheel zoom follows the cursor instead of always zooming from the center.

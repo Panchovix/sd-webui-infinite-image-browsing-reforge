@@ -20,6 +20,25 @@ api函数声明和启动分离方便另外一边被外部调用
 """
 
 
+def register_media_targets():
+    # Extension tabs are built before the Video and Audio paste fields. Bindings
+    # are connected by the WebUI after all visible tabs have been rendered.
+    if getattr(send, "tab_labels", {}).get("txt2img") != "txt2media":
+        return
+    from modules import scripts, shared
+
+    hidden = set(shared.opts.hidden_tabs)
+    text = gr.Textbox(elem_id="iib_hidden_media_info", interactive=True, lines=2)
+    for tab in ("txt2img", *getattr(scripts, "MEDIA_TABS", ())):
+        label = {"txt2img": "txt2media", "video": "Video", "audio": "Audio"}.get(tab)
+        if not label or label in hidden or tab in hidden:
+            continue
+        button = gr.Button(f"Send to {label}", elem_id=f"iib_hidden_params_{tab}")
+        send.register_paste_params_button(
+            send.ParamBinding(paste_button=button, tabname=tab, source_text_component=text)
+        )
+
+
 def on_ui_tabs():
     
     with gr.Blocks(analytics_enabled=False) as view:
@@ -56,6 +75,7 @@ def on_ui_tabs():
 
                 img_file_info = gr.Textbox(elem_id="iib_hidden_img_file_info")
                 img_update_trigger.click(img_update_func, outputs=[img, img_file_info])
+                register_media_targets()
                 for tab in ["txt2img", "img2img", "inpaint", "extras"]:
                     if hasattr(send, 'register_paste_params_button'):
                         btn = gr.Button(f"Send to {tab}", elem_id=f"iib_hidden_tab_{tab}")

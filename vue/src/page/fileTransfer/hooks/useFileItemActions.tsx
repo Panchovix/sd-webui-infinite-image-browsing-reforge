@@ -21,6 +21,7 @@ import { batchDownload, events, imgTransferBus, stackCache, tagStore, useEventLi
 import { openTiktokViewWithFiles } from '@/util/tiktokHelper'
 import { copyFilesAndUpdateViews, moveFilesAndUpdateViews } from './transferResult'
 import { getVisibleRange } from '@/util/scroller'
+import { mediaTargets, sendParameters } from '@/util/reforgeTransfer'
 
 
 export function useFileItemActions (
@@ -136,6 +137,22 @@ export function useFileItemActions (
     }
     const key = `${e.key}`
     
+    const target = mediaTargets.find(({ tab }) => key === 'sendParams-' + tab)
+    if (target) {
+      if (spinning.value) return
+      spinning.value = true
+      try {
+        const info = await getImageGenerationInfo(file.fullpath)
+        if (!info?.trim()) return message.warning(t('noGenerationParams'))
+        if (!await sendParameters(target.tab, info)) message.error(t('sendParamsFailed'))
+      } catch {
+        message.error(t('sendParamsFailed'))
+      } finally {
+        spinning.value = false
+      }
+      return
+    }
+
     if (key.startsWith('toggle-tag-')) {
       const tagId = +key.split('toggle-tag-')[1]
       const { is_remove } = await toggleCustomTagToImg({ tag_id: tagId, img_path: file.fullpath })

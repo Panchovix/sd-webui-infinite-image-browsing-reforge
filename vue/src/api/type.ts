@@ -2,6 +2,8 @@ export interface GlobalSettingPart {
   outdir_samples: string
   outdir_txt2img_samples: string
   outdir_img2img_samples: string
+  outdir_video_samples?: string
+  outdir_audio_samples?: string
   outdir_extras_samples: string
   outdir_grids: string
   outdir_txt2img_grids: string

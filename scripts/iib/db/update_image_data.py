@@ -27,6 +27,7 @@ from scripts.iib.tool import (
 )
 from scripts.iib.parsers.model import ImageGenerationInfo, ImageGenerationParams
 from scripts.iib.logger import logger
+from scripts.iib.reforge_media import read_media_infotext
 from scripts.iib.parsers.index import parse_image_info
 from scripts.iib.plugin import plugin_inst_map
 from scripts.iib.auto_tag import AutoTagMatcher
@@ -35,7 +36,13 @@ from scripts.iib.userdata import apply_pending_user_tags
 
 # 定义一个函数来获取图片文件的EXIF数据
 def get_exif_data(file_path):
-    if get_video_type(file_path):
+    if get_video_type(file_path) or is_audio_file(file_path):
+        info = read_media_infotext(file_path)
+        if info:
+            params = parse_generation_parameters(info)
+            return ImageGenerationInfo(
+                info, ImageGenerationParams(meta=params["meta"], pos_prompt=params["pos_prompt"], extra=params)
+            )
         # 对于视频文件，尝试读取对应的txt标签文件
         txt_path = get_img_geninfo_txt_path(file_path)
         if txt_path:
@@ -44,7 +51,8 @@ def get_exif_data(file_path):
                     content = f.read().strip()
                     if content:
                         # 复用现有解析逻辑，添加视频标识
-                        params = parse_generation_parameters(content + "\nSource Identifier: Video Tags")
+                        source = "Audio Tags" if is_audio_file(file_path) else "Video Tags"
+                        params = parse_generation_parameters(f"{content}\nSource Identifier: {source}")
                         return ImageGenerationInfo(
                             content,
                             ImageGenerationParams(
@@ -55,7 +63,7 @@ def get_exif_data(file_path):
                         )
             except Exception as e:
                 if is_dev:
-                    logger.error("Failed to read video txt file %s: %s", txt_path, e)
+                    logger.error("Failed to read media txt file %s: %s", txt_path, e)
         return ImageGenerationInfo()
     try:
         return parse_image_info(file_path)

@@ -1021,11 +1021,11 @@ def infinite_image_browsing_api(app: FastAPI, **kwargs):
                 mt,
                 cache_path,
             )
-            frame = iio.imread(
-                path,
-                index=16,
-                plugin="pyav",
-            )
+            try:
+                frame = iio.imread(path, index=16, plugin="pyav")
+            except (IndexError, StopIteration):
+                # Short reForge clips can have fewer than 17 frames.
+                frame = iio.imread(path, index=0, plugin="pyav")
 
             os.makedirs(cache_dir, exist_ok=True)
             iio.imwrite(cache_path, frame, extension=".webp")

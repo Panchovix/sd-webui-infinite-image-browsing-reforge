@@ -217,6 +217,7 @@ function setupMenu(global = {}) {
   const prompts = []
   const exif = []
   const component = load('page/fileTransfer/fullScreenContextMenu.vue', {
+    '@/util/reforgeTransfer': load('util/reforgeTransfer.ts', {}),
     vue: { ...vue, onMounted() {} },
     '@/api': {
       getImageGenerationInfo: () => new Promise(resolve => prompts.push(resolve)),

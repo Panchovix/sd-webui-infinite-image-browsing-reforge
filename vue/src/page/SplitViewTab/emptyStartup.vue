@@ -161,6 +161,8 @@ const walkModeSupportedDir = computed(() =>
     ({ key: k, types }) =>
       k === 'outdir_txt2img_samples' ||
       k === 'outdir_img2img_samples' ||
+      k === 'outdir_video_samples' ||
+      k === 'outdir_audio_samples' ||
       k === 'outdir_txt2img_grids' ||
       k === 'outdir_img2img_grids' ||
       types.includes('walk')

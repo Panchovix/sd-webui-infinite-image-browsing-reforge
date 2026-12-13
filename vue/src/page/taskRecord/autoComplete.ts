@@ -36,6 +36,8 @@ export const getQuickMovePaths = async ({
   picked.outdir_txt2img_samples ??= 'outputs/txt2img-images'
   const pathMap = {
     ...picked,
+    outdir_video_samples: global_setting.outdir_video_samples ?? '',
+    outdir_audio_samples: global_setting.outdir_audio_samples ?? '',
     cwd: sd_cwd,
     home,
     desktop: `${home}/Desktop`
@@ -55,6 +57,8 @@ export const getQuickMovePaths = async ({
   const cnMap: Record<Keys, string> = {
     outdir_txt2img_samples: t('t2i'),
     outdir_img2img_samples: t('i2i'),
+    outdir_video_samples: 'Video',
+    outdir_audio_samples: 'Audio',
     outdir_save: t('saveButtonSavesTo'),
     outdir_extras_samples: t('extra'),
     outdir_grids: t('gridImage'),
