@@ -20,9 +20,9 @@ INFO = ("Luz del sur, noche\nNegative prompt: blur\n"
 
 
 def write_sample(path, fmt, text):
-    with av.open(str(path), "w", format=fmt) as container:
+    with av.open(str(path), "w", format="matroska" if fmt == "mkv" else fmt) as container:
         container.metadata["comment"] = text
-        if fmt == "mp4":
+        if fmt in ("mp4", "mkv"):
             stream = container.add_stream("mpeg4", rate=24)
             stream.width = stream.height = 16
             stream.pix_fmt = "yuv420p"
@@ -51,6 +51,9 @@ class ReforgeMediaTest(unittest.TestCase):
     def test_generation_text_roundtrip_mp4(self):
         self._check_generation_text_roundtrip("mp4")
 
+    def test_generation_text_roundtrip_mkv(self):
+        self._check_generation_text_roundtrip("mkv")
+
     def test_generation_text_roundtrip_flac(self):
         self._check_generation_text_roundtrip("flac")
 
@@ -63,7 +66,7 @@ class ReforgeMediaTest(unittest.TestCase):
     def test_incomplete_media_and_sidecars(self):
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
-            for suffix in (".mp4", ".flac"):
+            for suffix in (".mp4", ".mkv", ".flac"):
                 path = tmp_path / ("sample" + suffix)
                 path.write_bytes(b"incomplete")
                 self.assertEqual(read_media_infotext(path), "")
@@ -90,14 +93,19 @@ class ReforgeMediaTest(unittest.TestCase):
             self.assertEqual(opts.data, {"outdir_audio_samples": ""})
 
     def test_single_frame_video_cover(self):
+        for fmt in ("mp4", "mkv"):
+            with self.subTest(fmt=fmt):
+                self._check_single_frame_video_cover(fmt)
+
+    def _check_single_frame_video_cover(self, fmt):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from scripts.iib import api
 
         with tempfile.TemporaryDirectory() as td:
             tmp_path = Path(td)
-            path = tmp_path / "one-frame.mp4"
-            write_sample(path, "mp4", INFO)
+            path = tmp_path / f"one-frame.{fmt}"
+            write_sample(path, fmt, INFO)
             with (
                 patch.object(api, "get_cache_dir", lambda: str(tmp_path)),
                 patch.object(api.DataBase, "path", str(tmp_path / "iib.db")),

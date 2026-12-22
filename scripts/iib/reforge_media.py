@@ -4,7 +4,7 @@ from pathlib import Path
 
 # Only the containers exported by modules_forge.media. Use a local file handle
 # and a specific demuxer so an arbitrary playlist is never opened by URL.
-_FORMATS = {".mp4": "mov", ".flac": "flac", ".wav": "wav", ".mp3": "mp3"}
+_FORMATS = {".mp4": "mov", ".mkv": "matroska", ".flac": "flac", ".wav": "wav", ".mp3": "mp3"}
 
 
 def read_media_infotext(path):
